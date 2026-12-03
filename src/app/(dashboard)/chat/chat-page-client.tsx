@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { ChatContainer } from '@/components/chat';
 import { useChatStore } from '@/stores/chat-store';
-import { type Podcast } from '@/types';
+import { type PodcastListItem } from '@/types';
 import { cn } from '@/lib/utils';
 
 // Suggested prompts for empty chat state
@@ -32,28 +32,27 @@ const SUGGESTED_PROMPTS = [
 ];
 
 export function ChatPageClient() {
-  const [podcasts, setPodcasts] = useState<Podcast[]>([]);
+  const [podcasts, setPodcasts] = useState<PodcastListItem[]>([]);
   const [selectedPodcastId, setSelectedPodcastId] = useState<string | null>(null);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
-  const { messages, sendMessage, setCurrentPodcastId } = useChatStore();
+  // ChatContainer loads the conversation for the selected podcast
+  const messages = useChatStore((state) => state.messages);
+  const sendMessage = useChatStore((state) => state.sendMessage);
 
   // Fetch user's podcasts
   useEffect(() => {
     async function fetchPodcasts() {
       try {
-        const response = await fetch('/api/podcasts');
+        // Only podcasts that are ready can be chatted with
+        const response = await fetch('/api/podcasts?status=ready&limit=200');
         if (response.ok) {
           const data = await response.json();
-          // Only show podcasts that are ready for chat
-          const readyPodcasts = (data.podcasts || []).filter(
-            (p: Podcast) => p.status === 'ready'
-          );
-          setPodcasts(readyPodcasts);
+          setPodcasts(data.podcasts || []);
         }
-      } catch (error) {
-        console.error('Failed to fetch podcasts:', error);
+      } catch {
+        // Leave the list empty; the page shows the empty state
       } finally {
         setIsLoading(false);
       }
@@ -61,11 +60,6 @@ export function ChatPageClient() {
 
     fetchPodcasts();
   }, []);
-
-  // Update chat store when podcast selection changes
-  useEffect(() => {
-    setCurrentPodcastId(selectedPodcastId);
-  }, [selectedPodcastId, setCurrentPodcastId]);
 
   const handlePodcastSelect = (podcastId: string | null) => {
     setSelectedPodcastId(podcastId);

@@ -5,9 +5,7 @@
  * Types are organized into sections:
  * - Core Database Models (matching Supabase schema)
  * - Chat Types
- * - API Request/Response Types
  * - Supabase Database Type
- * - Utility Types
  */
 
 // ============================================
@@ -62,6 +60,8 @@ export interface Podcast {
   audio_url: string | null;
   /** Path in the private 'podcast-audio' bucket: {user_id}/{file} */
   audio_path: string | null;
+  /** AssemblyAI job id while/after transcribing */
+  transcription_job_id: string | null;
   /** Original source URL if imported from RSS/URL (optional) */
   source_url: string | null;
   /** Duration in seconds (optional, populated after upload) */
@@ -81,6 +81,11 @@ export interface Podcast {
   /** ISO timestamp of last update */
   updated_at: string;
 }
+
+/**
+ * Podcast as returned by list endpoints (no transcript or legacy URL fields)
+ */
+export type PodcastListItem = Omit<Podcast, 'transcript' | 'audio_url' | 'source_url'>;
 
 /**
  * Podcast Chunk
@@ -154,84 +159,6 @@ export interface ChatMessage {
   sources: ChatSource[] | null;
   /** ISO timestamp of when message was sent */
   created_at: string;
-}
-
-// ============================================
-// API REQUEST/RESPONSE TYPES
-// Types for API route handlers
-// ============================================
-
-/**
- * Generic API Response wrapper
- */
-export interface ApiResponse<T> {
-  data?: T;
-  error?: string;
-}
-
-/**
- * Paginated API Response
- */
-export interface PaginatedResponse<T> {
-  data: T[];
-  total: number;
-  page: number;
-  limit: number;
-  hasMore: boolean;
-}
-
-/**
- * Transcription Job Status
- * Tracks AssemblyAI transcription progress
- */
-export interface TranscriptionJob {
-  id: string;
-  status: 'queued' | 'processing' | 'completed' | 'error';
-  podcast_id: string;
-}
-
-/**
- * Chat API Request
- */
-export interface ChatRequest {
-  /** The user's message */
-  message: string;
-  /** Optional: limit chat to specific podcasts */
-  podcast_ids?: string[];
-  /** Optional: conversation history for context */
-  history?: Pick<ChatMessage, 'role' | 'content'>[];
-}
-
-/**
- * Chat API Response
- */
-export interface ChatResponse {
-  /** The assistant's response */
-  message: string;
-  /** Source citations used to generate the response */
-  sources: ChatSource[];
-}
-
-/**
- * Upload API Response
- */
-export interface UploadResponse {
-  podcast_id: string;
-  audio_path: string;
-}
-
-/**
- * Embed API Request
- */
-export interface EmbedRequest {
-  podcast_id: string;
-}
-
-/**
- * Transcribe API Request
- */
-export interface TranscribeRequest {
-  podcast_id: string;
 }
 
 // ============================================
@@ -325,75 +252,4 @@ export interface Database {
       [_ in never]: never;
     };
   };
-}
-
-// ============================================
-// UTILITY TYPES
-// Helper types used throughout the app
-// ============================================
-
-/**
- * Podcast with user relation
- */
-export interface PodcastWithUser extends Podcast {
-  user: Pick<User, 'id' | 'email' | 'full_name' | 'avatar_url'>;
-}
-
-/**
- * Chat message for UI (includes pending state)
- */
-export interface ChatMessageUI extends Omit<ChatMessage, 'id' | 'user_id' | 'created_at'> {
-  id: string;
-  isStreaming?: boolean;
-  isPending?: boolean;
-}
-
-/**
- * Podcast filter options
- */
-export interface PodcastFilters {
-  status?: PodcastStatus;
-  search?: string;
-  sortBy?: 'created_at' | 'updated_at' | 'title' | 'duration';
-  sortOrder?: 'asc' | 'desc';
-}
-
-/**
- * Upload progress state
- */
-export interface UploadProgress {
-  fileName: string;
-  progress: number;
-  status: 'idle' | 'uploading' | 'processing' | 'complete' | 'error';
-  error?: string;
-}
-
-/**
- * Transcript Segment
- * A segment of transcript with timing information
- */
-export interface TranscriptSegment {
-  text: string;
-  start: number;
-  end: number;
-  speaker?: string;
-}
-
-// ============================================
-// SUPABASE HELPER TYPES
-// Helper types for working with Supabase client
-// ============================================
-
-/**
- * Helper type to make Supabase queries more flexible
- * Use this when TypeScript inference doesn't work correctly
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type SupabaseRecord = Record<string, any>;
-
-/**
- * Cast Supabase data to a specific type
- */
-export function asType<T>(data: unknown): T {
-  return data as T;
 }

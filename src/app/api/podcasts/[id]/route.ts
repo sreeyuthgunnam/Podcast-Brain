@@ -8,9 +8,10 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { createRouteHandlerClient } from '@/lib/supabase/server';
+import { createClient } from '@/lib/supabase/server';
 import { AUDIO_BUCKET, getAudioPath, isOwnedAudioPath } from '@/lib/audio-path';
 import type { Podcast } from '@/types';
+import { logger } from '@/lib/logger';
 
 // ============================================
 // TYPES
@@ -60,7 +61,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
     if (!idSchema.safeParse(id).success) return notFound();
-    const supabase = await createRouteHandlerClient();
+    const supabase = await createClient();
 
     // Check authentication
     const {
@@ -110,7 +111,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       } as Podcast & { chunks_count: number },
     });
   } catch (error) {
-    console.error('GET /api/podcasts/[id] error:', error);
+    logger.error('podcast.get_failed', { error: error });
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -132,7 +133,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
     if (!idSchema.safeParse(id).success) return notFound();
-    const supabase = await createRouteHandlerClient();
+    const supabase = await createClient();
 
     // Check authentication
     const {
@@ -199,7 +200,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       .single();
 
     if (updateError) {
-      console.error('Update error:', updateError);
+      logger.error('podcast.update_failed', { error: updateError });
       return NextResponse.json(
         { error: 'Failed to update podcast' },
         { status: 500 }
@@ -210,7 +211,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       data: updatedPodcast as Podcast,
     });
   } catch (error) {
-    console.error('PATCH /api/podcasts/[id] error:', error);
+    logger.error('podcast.patch_failed', { error: error });
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -236,7 +237,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
     if (!idSchema.safeParse(id).success) return notFound();
-    const supabase = await createRouteHandlerClient();
+    const supabase = await createClient();
 
     // Check authentication
     const {
@@ -283,7 +284,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
         .remove([audioPath]);
 
       if (storageError) {
-        console.warn('Failed to delete audio file:', storageError);
+        logger.warn('podcast.audio_delete_failed', { error: storageError });
         // Continue with podcast deletion even if storage delete fails
       }
     }
@@ -295,7 +296,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       .eq('id', id);
 
     if (deleteError) {
-      console.error('Delete error:', deleteError);
+      logger.error('podcast.delete_failed', { error: deleteError });
       return NextResponse.json(
         { error: 'Failed to delete podcast' },
         { status: 500 }
@@ -306,7 +307,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       message: 'Podcast deleted successfully',
     });
   } catch (error) {
-    console.error('DELETE /api/podcasts/[id] error:', error);
+    logger.error('podcast.delete_crashed', { error: error });
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

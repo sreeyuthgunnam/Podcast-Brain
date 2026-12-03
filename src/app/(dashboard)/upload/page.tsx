@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 
 import { PodcastUploader } from '@/components/upload/podcast-uploader';
+import { MAX_UPLOAD_MB } from '@/lib/storage';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 
 export const metadata: Metadata = {
@@ -18,9 +19,9 @@ export const metadata: Metadata = {
 
 const tips = [
   { icon: FileAudio, title: 'Supported Formats', description: 'MP3, WAV, M4A, OGG, and WebM audio files' },
-  { icon: HardDrive, title: 'Maximum File Size', description: '100MB per file' },
+  { icon: HardDrive, title: 'Maximum File Size', description: `${MAX_UPLOAD_MB}MB per file` },
   { icon: Clock, title: 'Processing Time', description: 'Longer episodes may take a few minutes to transcribe' },
-  { icon: Bell, title: 'Notifications', description: "You'll be notified when processing is complete" },
+  { icon: Bell, title: 'Background Processing', description: 'You can leave the page: processing continues and the episode shows live progress' },
 ];
 
 const features = [

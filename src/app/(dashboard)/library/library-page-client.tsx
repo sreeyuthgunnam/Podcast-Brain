@@ -15,7 +15,8 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { showSuccess, showError } from '@/lib/toast';
 import { cn } from '@/lib/utils';
-import type { Podcast, PodcastStatus } from '@/types';
+import type { PodcastListItem, PodcastStatus } from '@/types';
+import { useInFlightSync } from '@/hooks/use-in-flight-sync';
 
 type SortOption = 'newest' | 'oldest' | 'title-asc';
 type StatusFilter = 'all' | PodcastStatus;
@@ -53,7 +54,7 @@ function useDebounce<T>(value: T, delay: number): T {
 }
 
 export function LibraryPageClient() {
-  const [podcasts, setPodcasts] = useState<Podcast[]>([]);
+  const [podcasts, setPodcasts] = useState<PodcastListItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [displayCount, setDisplayCount] = useState(ITEMS_PER_PAGE);
@@ -75,7 +76,7 @@ export function LibraryPageClient() {
     setError(null);
 
     try {
-      const response = await fetch('/api/podcasts');
+      const response = await fetch('/api/podcasts?limit=200', { cache: 'no-store' });
       if (!response.ok) {
         throw new Error('Failed to fetch podcasts');
       }
@@ -91,6 +92,12 @@ export function LibraryPageClient() {
   useEffect(() => {
     fetchPodcasts();
   }, [fetchPodcasts]);
+
+  // Keep processing podcasts moving and their status badges current
+  useInFlightSync(podcasts, (updated) => {
+    const byId = new Map(updated.map((podcast) => [podcast.id, podcast]));
+    setPodcasts((prev) => prev.map((podcast) => byId.get(podcast.id) ?? podcast));
+  });
 
   // Handle delete
   const handleDelete = async (id: string) => {
@@ -108,8 +115,7 @@ export function LibraryPageClient() {
       
       // Show success toast
       showSuccess('Podcast deleted', 'The podcast has been permanently removed.');
-    } catch (err) {
-      console.error('Delete error:', err);
+    } catch {
       showError('Failed to delete podcast', 'Please try again.');
     }
   };

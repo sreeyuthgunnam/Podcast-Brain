@@ -31,8 +31,9 @@ This guide will walk you through setting up all the required services and config
    - **Project URL** → `NEXT_PUBLIC_SUPABASE_URL`
    - **anon/public** key → `NEXT_PUBLIC_SUPABASE_ANON_KEY`
 
-> ⚠️ The app does **not** need the `service_role` key. Don't add it to your
-> environment: everything runs with the signed-in user's permissions and RLS.
+> ⚠️ The `service_role` key bypasses Row Level Security. It is **optional** and
+> only used by the AssemblyAI webhook (see [5.2](#52-background-processing-optional)).
+> Never expose it in client code or as a `NEXT_PUBLIC_` variable.
 
 ### 1.3 Create the Database
 
@@ -206,7 +207,8 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
      - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
      - `OPENAI_API_KEY`
      - `ASSEMBLYAI_API_KEY`
-     - `NEXT_PUBLIC_APP_URL` (set to your Vercel URL)
+     - `NEXT_PUBLIC_APP_URL` (set to your production URL, **not** localhost)
+     - Optional: `SUPABASE_SERVICE_ROLE_KEY` + `ASSEMBLYAI_WEBHOOK_SECRET` (see 5.2)
 
 4. **Deploy**
    - Click **Deploy**
@@ -218,7 +220,35 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
      - Add your production URL to **Site URL**
      - Add to **Redirect URLs**: `https://your-app.vercel.app/**`
 
-### 5.2 Custom Domain (Optional)
+### 5.2 Background Processing (Optional)
+
+Transcription runs as an AssemblyAI job. When it finishes, the app has to save
+the transcript and build the search index. There are two ways that happens:
+
+- **Polling (default, no setup):** the episode page, dashboard and library ask
+  the server for progress every few seconds. If nobody has the app open, a
+  finished job waits until someone does, then completes in under a minute.
+- **Webhooks (recommended for production):** AssemblyAI calls
+  `/api/webhooks/assemblyai` the moment a job finishes, so podcasts complete
+  even when nobody is online. To enable, add both variables in Vercel and redeploy:
+
+  | Variable | Value |
+  |----------|-------|
+  | `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` |
+  | `ASSEMBLYAI_WEBHOOK_SECRET` | Output of `openssl rand -hex 32` |
+
+  Webhooks need a public HTTPS URL, so they are only registered when
+  `NEXT_PUBLIC_APP_URL` (or the Vercel production URL) is `https://`.
+  `GET /api/health` shows `"backgroundProcessing": true` when enabled.
+
+### 5.3 Monitoring
+
+- Point an uptime monitor (UptimeRobot, Better Stack) at `/api/health`;
+  it returns `503` if configuration or the database is broken.
+- Server logs are one JSON object per line. In Vercel → Logs, filter by
+  fields such as `"msg":"pipeline.process_failed"` or a `podcastId`.
+
+### 5.4 Custom Domain (Optional)
 
 1. In Vercel, go to **Settings** → **Domains**
 2. Add your custom domain
@@ -226,13 +256,15 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
 4. Update `NEXT_PUBLIC_APP_URL` environment variable
 5. Update Supabase redirect URLs
 
-### 5.3 Production Checklist
+### 5.5 Production Checklist
 
 - [ ] All environment variables set in production
 - [ ] Supabase URL configuration updated
 - [ ] `supabase/schema.sql`, `supabase/storage.sql` and all migrations run
 - [ ] `podcast-audio` bucket is private
 - [ ] `NEXT_PUBLIC_APP_URL` set to the production URL (not localhost)
+- [ ] `/api/health` returns `"status": "ok"`
+- [ ] Webhooks enabled (optional, see 5.2) and an uptime monitor on `/api/health`
 - [ ] pgvector extension enabled
 - [ ] Custom domain configured (optional)
 - [ ] SSL certificate active
@@ -256,17 +288,20 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
 **"Storage upload failed"**
 - Check the `podcast-audio` bucket exists (it should be private)
 - Verify `supabase/storage.sql` has been run
-- Ensure file size is under 100MB
+- Ensure the file is under the upload limit (50 MB on Supabase Free)
 
 **"Vector search not working"**
 - Ensure pgvector extension is enabled
 - Verify embeddings are being created
 - Check the similarity threshold
 
-**"Transcription stuck on processing"**
+**"Podcast stuck in Transcribing or Processing"**
 - Check AssemblyAI API key is valid
 - Check AssemblyAI dashboard for errors
-- Use **Try again** on the episode page (each user can start 5 transcriptions per day)
+- Open the episode page: it advances finished jobs automatically, and abandoned
+  processing is resumed after 5 minutes
+- Use **Try again** if it shows an error (each user can start 5 transcriptions per day;
+  retries of already-transcribed podcasts only re-index and don't count)
 
 ### Getting Help
 

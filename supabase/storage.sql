@@ -18,7 +18,7 @@ VALUES (
   'podcast-audio',
   'podcast-audio',
   false, -- Private: never make this public, uploads are personal
-  104857600, -- 100MB in bytes (100 * 1024 * 1024)
+  52428800, -- 50MB: the Supabase Free plan maximum (raise on Pro together with NEXT_PUBLIC_MAX_UPLOAD_MB)
   ARRAY[
     'audio/mpeg', 'audio/mp3',
     'audio/wav', 'audio/wave', 'audio/x-wav',

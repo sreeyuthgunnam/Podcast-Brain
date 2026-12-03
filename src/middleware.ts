@@ -1,83 +1,72 @@
 /**
  * Next.js Middleware
- * 
- * This middleware runs on every request matching the configured paths.
- * It handles:
- * 1. Refreshing Supabase auth tokens
- * 2. Protecting dashboard routes (redirect to login if not authenticated)
- * 3. Redirecting authenticated users away from auth pages
+ *
+ * Pages:
+ *   1. Refresh the Supabase session cookie
+ *   2. Redirect signed-out users away from app pages
+ *   3. Redirect signed-in users away from login/signup
+ *
+ * API routes:
+ *   Reject state-changing requests sent from another site (CSRF defence in
+ *   depth on top of SameSite cookies). Routes authenticate themselves, so
+ *   the session is not refreshed here (saves one auth round trip per call).
  */
 
 import { type NextRequest, NextResponse } from 'next/server';
 import { updateSession } from '@/lib/supabase/middleware';
 
-/**
- * Routes that require authentication
- */
-const protectedRoutes = [
-  '/dashboard',
-  '/library',
-  '/upload',
-  '/episode',
-  '/chat',
-];
-
-/**
- * Routes that should redirect to dashboard if already authenticated
- */
+const protectedRoutes = ['/dashboard', '/library', '/upload', '/episode', '/chat'];
 const authRoutes = ['/login', '/signup', '/forgot-password'];
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function matchesRoute(pathname: string, routes: string[]): boolean {
+  return routes.some((route) => pathname === route || pathname.startsWith(`${route}/`));
+}
+
+/** True if the request's Origin (when present) is this site */
+function isSameOrigin(request: NextRequest): boolean {
+  const origin = request.headers.get('origin');
+  // Browsers always send Origin on cross-site POST/PATCH/DELETE; non-browser
+  // clients (e.g. the AssemblyAI webhook) have no ambient cookies to abuse.
+  if (!origin) return true;
+
+  const host = request.headers.get('x-forwarded-host') ?? request.headers.get('host');
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Update session and get user
+  if (pathname.startsWith('/api/')) {
+    if (!SAFE_METHODS.has(request.method) && !isSameOrigin(request)) {
+      return NextResponse.json({ success: false, error: 'Forbidden' }, { status: 403 });
+    }
+    return NextResponse.next();
+  }
+
   const { supabaseResponse, user } = await updateSession(request);
 
-  // Check if the current path is a protected route
-  const isProtectedRoute = protectedRoutes.some(
-    (route) => pathname.startsWith(route)
-  );
-
-  // Check if the current path is an auth route
-  const isAuthRoute = authRoutes.some(
-    (route) => pathname.startsWith(route)
-  );
-
-  // Redirect unauthenticated users away from protected routes
-  if (isProtectedRoute && !user) {
+  if (matchesRoute(pathname, protectedRoutes) && !user) {
     const redirectUrl = new URL('/login', request.url);
-    // Store the original URL to redirect back after login
     redirectUrl.searchParams.set('redirectTo', pathname);
     return NextResponse.redirect(redirectUrl);
   }
 
-  // Redirect authenticated users away from auth pages
-  if (isAuthRoute && user) {
+  if (matchesRoute(pathname, authRoutes) && user) {
     return NextResponse.redirect(new URL('/dashboard', request.url));
   }
 
   return supabaseResponse;
 }
 
-/**
- * Matcher configuration
- * 
- * This middleware will run on all routes except:
- * - _next/static (static files)
- * - _next/image (image optimization files)
- * - favicon.ico (favicon file)
- * - public folder files (images, etc.)
- * - API routes (handled separately)
- */
 export const config = {
   matcher: [
-    /*
-     * Match all request paths except:
-     * - _next/static (static files)
-     * - _next/image (image optimization files)
-     * - favicon.ico (favicon file)
-     * - public folder files with extensions
-     */
-    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+    // Everything except static assets and Next.js internals
+    '/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)',
   ],
 };

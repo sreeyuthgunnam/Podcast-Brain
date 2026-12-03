@@ -15,8 +15,13 @@ import { AUDIO_BUCKET } from '@/lib/audio-path';
 // CONSTANTS
 // ============================================
 
-/** Maximum file size: 100MB */
-const MAX_FILE_SIZE = 100 * 1024 * 1024;
+/**
+ * Maximum file size. Defaults to 50 MB, the Supabase Free plan limit.
+ * On the Pro plan, raise NEXT_PUBLIC_MAX_UPLOAD_MB and the bucket's
+ * file_size_limit together.
+ */
+const MAX_UPLOAD_MB = Number(process.env.NEXT_PUBLIC_MAX_UPLOAD_MB) || 50;
+const MAX_FILE_SIZE = MAX_UPLOAD_MB * 1024 * 1024;
 
 /** Allowed audio MIME types */
 const ALLOWED_MIME_TYPES = [
@@ -81,9 +86,17 @@ export interface ValidationResult {
  */
 export async function uploadPodcastAudio(
   file: File,
-  userId: string
+  userId: string,
+  options: { onProgress?: (percent: number) => void; signal?: AbortSignal } = {}
 ): Promise<UploadResult> {
   const supabase = createClient();
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  if (!session) {
+    throw new Error('Your session has expired. Please sign in again.');
+  }
 
   // Generate unique filename: {userId}/{timestamp}_{filename}
   const timestamp = Date.now();
@@ -98,21 +111,76 @@ export async function uploadPodcastAudio(
     ? file.type
     : MIME_BY_EXTENSION[extension] || 'audio/mpeg';
 
-  // Upload file to Supabase Storage
-  const { data, error } = await supabase.storage
-    .from(BUCKET_NAME)
-    .upload(path, file, {
-      cacheControl: '3600',
-      contentType,
-      upsert: false,
-    });
+  // supabase-js cannot report progress or cancel an upload, so this talks to
+  // the same Storage REST endpoint it uses, via XMLHttpRequest.
+  const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/${BUCKET_NAME}/${path
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/')}`;
 
-  if (error) {
-    console.error('Upload error:', error);
-    throw new Error(`Failed to upload file: ${error.message}`);
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.setRequestHeader('Authorization', `Bearer ${session.access_token}`);
+    xhr.setRequestHeader('apikey', process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!);
+    xhr.setRequestHeader('Content-Type', contentType);
+    xhr.setRequestHeader('Cache-Control', 'max-age=3600');
+    xhr.setRequestHeader('x-upsert', 'false');
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        options.onProgress?.(Math.round((event.loaded / event.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      reject(new Error(describeUploadError(xhr.status, xhr.responseText)));
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading. Please try again.'));
+    xhr.onabort = () => reject(new DOMException('Upload cancelled', 'AbortError'));
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        reject(new DOMException('Upload cancelled', 'AbortError'));
+        return;
+      }
+      options.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
+
+    xhr.send(file);
+  });
+
+  return { path };
+}
+
+function describeUploadError(status: number, body: string): string {
+  // Storage sometimes reports the real status inside the JSON body
+  let parsed: { statusCode?: string; message?: string } = {};
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    // not JSON
   }
+  const code = Number(parsed.statusCode) || status;
+  const message = (parsed.message || '').toLowerCase();
 
-  return { path: data.path };
+  if (code === 413 || message.includes('maximum allowed size')) {
+    return `This file is larger than the ${MAX_UPLOAD_MB} MB limit.`;
+  }
+  if (code === 415 || message.includes('mime type')) {
+    return 'This audio format is not supported.';
+  }
+  if (code === 401 || message.includes('jwt')) {
+    return 'Your session has expired. Please sign in again.';
+  }
+  if (code === 403 || message.includes('row-level security')) {
+    return 'Upload not allowed. You may have reached the limit of 100 files; delete some old podcasts and try again.';
+  }
+  return 'Upload failed. Please try again.';
 }
 
 /**
@@ -134,7 +202,6 @@ export async function deletePodcastAudio(path: string): Promise<void> {
     .remove([path]);
 
   if (error) {
-    console.error('Delete error:', error);
     throw new Error(`Failed to delete file: ${error.message}`);
   }
 }
@@ -306,4 +373,4 @@ export function formatDuration(
 // UTILITY EXPORTS
 // ============================================
 
-export { MAX_FILE_SIZE, ALLOWED_EXTENSIONS, ALLOWED_MIME_TYPES, BUCKET_NAME };
+export { MAX_FILE_SIZE, MAX_UPLOAD_MB, ALLOWED_EXTENSIONS, ALLOWED_MIME_TYPES, BUCKET_NAME };
