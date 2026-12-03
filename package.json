@@ -7,9 +7,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
+    "lint": "eslint .",
     "type-check": "tsc --noEmit",
-    "check": "npm run lint && npm run type-check"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run lint && npm run type-check && npm test"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
@@ -40,16 +42,19 @@
     "zustand": "^5.0.9"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.3.16",
+    "@eslint/eslintrc": "^3.3.7",
     "@types/node": "^20",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "eslint": "^8",
+    "eslint": "^9.39.5",
     "eslint-config-next": "^15.5.29",
     "postcss": "^8.5.34",
     "tailwindcss": "^3.4.1",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^4.1.12"
   },
   "overrides": {
-    "postcss": "$postcss"
+    "postcss": "^8.5.34"
   }
 }

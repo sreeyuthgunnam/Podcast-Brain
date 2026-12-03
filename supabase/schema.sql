@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS public.podcasts (
   description TEXT,
   audio_url TEXT, -- Legacy public URL; new uploads use audio_path
   audio_path TEXT, -- Path in the private 'podcast-audio' bucket: {user_id}/{file}
+  transcription_job_id TEXT, -- AssemblyAI transcript id while/after transcribing
   source_url TEXT,
   duration INTEGER, -- Duration in seconds
   transcript TEXT,
@@ -62,7 +63,8 @@ CREATE TABLE IF NOT EXISTS public.podcasts (
   CONSTRAINT podcasts_audio_path_owner CHECK (audio_path IS NULL OR split_part(audio_path, '/', 1) = user_id::text),
   CONSTRAINT podcasts_title_length CHECK (char_length(title) <= 255),
   CONSTRAINT podcasts_description_length CHECK (description IS NULL OR char_length(description) <= 5000),
-  CONSTRAINT podcasts_transcript_length CHECK (transcript IS NULL OR char_length(transcript) <= 1500000)
+  CONSTRAINT podcasts_transcript_length CHECK (transcript IS NULL OR char_length(transcript) <= 1500000),
+  CONSTRAINT podcasts_transcription_job_id_format CHECK (transcription_job_id IS NULL OR transcription_job_id ~ '^[A-Za-z0-9_-]{1,100}$')
 );
 
 COMMENT ON TABLE public.podcasts IS 'Uploaded podcasts and episodes';
@@ -101,7 +103,8 @@ CREATE TABLE IF NOT EXISTS public.chat_messages (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
   
   -- Validate role values
-  CONSTRAINT valid_role CHECK (role IN ('user', 'assistant'))
+  CONSTRAINT valid_role CHECK (role IN ('user', 'assistant')),
+  CONSTRAINT chat_messages_content_length CHECK (char_length(content) <= 20000)
 );
 
 COMMENT ON TABLE public.chat_messages IS 'Chat conversation history with source citations';
@@ -120,6 +123,8 @@ CREATE INDEX IF NOT EXISTS idx_podcasts_user_id ON public.podcasts(user_id);
 CREATE INDEX IF NOT EXISTS idx_podcasts_created_at ON public.podcasts(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_podcasts_status ON public.podcasts(status);
 CREATE INDEX IF NOT EXISTS idx_podcasts_user_status ON public.podcasts(user_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_podcasts_transcription_job_id
+  ON public.podcasts(transcription_job_id) WHERE transcription_job_id IS NOT NULL;
 
 -- Podcast chunks indexes
 CREATE INDEX IF NOT EXISTS idx_podcast_chunks_podcast_id ON public.podcast_chunks(podcast_id);
@@ -261,11 +266,21 @@ CREATE POLICY "Users can view own chat messages"
   FOR SELECT
   USING (auth.uid() = user_id);
 
--- Users can create chat messages
+-- Users can create chat messages (only about their own podcasts)
 CREATE POLICY "Users can create chat messages"
   ON public.chat_messages
   FOR INSERT
-  WITH CHECK (auth.uid() = user_id);
+  WITH CHECK (
+    auth.uid() = user_id
+    AND (
+      podcast_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM public.podcasts
+        WHERE podcasts.id = chat_messages.podcast_id
+          AND podcasts.user_id = auth.uid()
+      )
+    )
+  );
 
 -- Users can delete their own chat messages
 CREATE POLICY "Users can delete own chat messages"
@@ -313,6 +328,7 @@ CREATE OR REPLACE TRIGGER on_auth_user_created
 CREATE OR REPLACE FUNCTION public.update_updated_at()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 BEGIN
   NEW.updated_at = NOW();

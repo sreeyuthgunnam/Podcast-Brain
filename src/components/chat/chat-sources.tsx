@@ -8,6 +8,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible';
+import { usePlayback } from '@/components/podcast/playback-context';
 import { cn, formatSecondsToTimestamp, truncateText } from '@/lib/utils';
 
 interface ChatSourcesProps {
@@ -47,27 +48,29 @@ interface SourceCardProps {
 }
 
 function SourceCard({ source }: SourceCardProps) {
-  const similarityPercent = Math.round(source.similarity * 100);
+  const { seek } = usePlayback();
+  const similarityPercent = Math.round((source.similarity ?? 0) * 100);
+  const hasTimestamp = typeof source.start_time === 'number';
 
   return (
     <div className="rounded-lg border bg-muted/30 p-3 text-sm">
-      {/* Header: Podcast title and timestamp */}
+      {/* Header: Podcast title and match */}
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="font-medium text-foreground line-clamp-1">
-          {source.podcast_title}
+          {source.podcast_title || 'Podcast'}
         </div>
         <SimilarityBadge percent={similarityPercent} />
       </div>
 
-      {/* Timestamp */}
-      {source.start_time !== null && (
+      {/* Timestamp: plays the audio from this point */}
+      {hasTimestamp && source.podcast_id && (
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
           <Clock className="h-3 w-3" />
           <button
-            className="hover:text-primary hover:underline transition-colors"
-            onClick={() => {
-              // Future: Navigate to timestamp in audio player
-            }}
+            type="button"
+            className="hover:text-primary hover:underline transition-colors font-mono"
+            onClick={() => seek(source.podcast_id, source.start_time as number)}
+            title="Play from here"
           >
             {formatSecondsToTimestamp(source.start_time)}
           </button>
@@ -75,8 +78,8 @@ function SourceCard({ source }: SourceCardProps) {
       )}
 
       {/* Content snippet */}
-      <p className="text-muted-foreground text-xs leading-relaxed">
-        {truncateText(source.chunk_content, 200)}
+      <p className="text-muted-foreground text-xs leading-relaxed whitespace-pre-line">
+        {truncateText(source.chunk_content ?? '', 200)}
       </p>
     </div>
   );

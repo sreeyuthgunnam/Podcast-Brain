@@ -7,9 +7,11 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { createRouteHandlerClient } from '@/lib/supabase/server';
+import { createClient } from '@/lib/supabase/server';
 import { isOwnedAudioPath } from '@/lib/audio-path';
-import type { Podcast, PodcastStatus } from '@/types';
+import { PODCAST_LIST_COLUMNS } from '@/lib/podcast-columns';
+import type { Podcast, PodcastListItem, PodcastStatus } from '@/types';
+import { logger } from '@/lib/logger';
 
 // ============================================
 // VALIDATION SCHEMAS
@@ -30,7 +32,7 @@ type CreatePodcastInput = z.infer<typeof createPodcastSchema>;
 const listQuerySchema = z.object({
   search: z.string().max(200).optional(),
   status: z.enum(['uploading', 'transcribing', 'processing', 'ready', 'error']).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
   offset: z.coerce.number().int().min(0).max(100000).default(0),
 });
 
@@ -49,12 +51,12 @@ function escapeLike(value: string): string {
  * Query params:
  * - search: Filter by title (contains)
  * - status: Filter by status
- * - limit: Number of results (default 20, max 100)
+ * - limit: Number of results (default 50, max 200)
  * - offset: Pagination offset (default 0)
  */
 export async function GET(request: NextRequest) {
   try {
-    const supabase = await createRouteHandlerClient();
+    const supabase = await createClient();
 
     // Check authentication
     const {
@@ -90,7 +92,7 @@ export async function GET(request: NextRequest) {
     // Build query
     let query = supabase
       .from('podcasts')
-      .select('*', { count: 'exact' })
+      .select(PODCAST_LIST_COLUMNS, { count: 'exact' })
       .eq('user_id', user.id)
       .order('created_at', { ascending: false });
 
@@ -111,7 +113,7 @@ export async function GET(request: NextRequest) {
     const { data: podcasts, error, count } = await query;
 
     if (error) {
-      console.error('Database error:', error);
+      logger.error('podcasts.list_failed', { error: error });
       return NextResponse.json(
         { error: 'Failed to fetch podcasts' },
         { status: 500 }
@@ -119,11 +121,11 @@ export async function GET(request: NextRequest) {
     }
 
     return NextResponse.json({
-      podcasts: podcasts as Podcast[],
+      podcasts: (podcasts ?? []) as PodcastListItem[],
       total: count || 0,
     });
   } catch (error) {
-    console.error('GET /api/podcasts error:', error);
+    logger.error('podcasts.list_crashed', { error: error });
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -146,7 +148,7 @@ export async function GET(request: NextRequest) {
  */
 export async function POST(request: NextRequest) {
   try {
-    const supabase = await createRouteHandlerClient();
+    const supabase = await createClient();
 
     // Check authentication
     const {
@@ -208,7 +210,7 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (insertError) {
-      console.error('Insert error:', insertError);
+      logger.error('podcasts.insert_failed', { error: insertError });
       return NextResponse.json(
         { error: 'Failed to create podcast' },
         { status: 500 }
@@ -220,7 +222,7 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
   } catch (error) {
-    console.error('POST /api/podcasts error:', error);
+    logger.error('podcasts.create_crashed', { error: error });
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

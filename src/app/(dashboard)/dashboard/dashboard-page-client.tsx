@@ -21,7 +21,8 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn, formatRelativeTime, truncateText } from '@/lib/utils';
-import type { Podcast, ChatMessage, PodcastStatus } from '@/types';
+import type { PodcastListItem, ChatMessage, PodcastStatus } from '@/types';
+import { useInFlightSync } from '@/hooks/use-in-flight-sync';
 
 interface StatsData {
   totalPodcasts: number;
@@ -35,7 +36,7 @@ interface StatsData {
     ready: number;
     error: number;
   };
-  recentPodcasts: Podcast[];
+  recentPodcasts: PodcastListItem[];
   recentChats: ChatMessage[];
 }
 
@@ -44,11 +45,11 @@ export function DashboardPageClient() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchStats = async () => {
-    setIsLoading(true);
+  const fetchStats = async (showSpinner = true) => {
+    if (showSpinner) setIsLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/stats');
+      const response = await fetch('/api/stats', { cache: 'no-store' });
       if (!response.ok) throw new Error('Failed to fetch stats');
       const data = await response.json();
       setStats(data);
@@ -62,6 +63,15 @@ export function DashboardPageClient() {
   useEffect(() => {
     fetchStats();
   }, []);
+
+  // While something is processing, advance it and refresh the numbers
+  // when any status changes
+  useInFlightSync(stats?.recentPodcasts ?? [], (updated) => {
+    const current = new Map((stats?.recentPodcasts ?? []).map((p) => [p.id, p.status]));
+    if (updated.some((podcast) => current.get(podcast.id) !== podcast.status)) {
+      fetchStats(false);
+    }
+  });
 
   // Get current date
   const today = new Date().toLocaleDateString('en-US', {
@@ -89,7 +99,7 @@ export function DashboardPageClient() {
         <AlertCircle className="w-12 h-12 text-destructive mb-4" />
         <h2 className="text-xl font-semibold mb-2">Failed to load dashboard</h2>
         <p className="text-muted-foreground mb-4">{error}</p>
-        <Button onClick={fetchStats}>
+        <Button onClick={() => fetchStats()}>
           <RefreshCw className="w-4 h-4 mr-2" />
           Try Again
         </Button>
@@ -309,7 +319,7 @@ function formatHours(seconds: number): string {
 }
 
 interface ProcessingItemProps {
-  podcast: Podcast;
+  podcast: PodcastListItem;
 }
 
 function ProcessingItem({ podcast }: ProcessingItemProps) {
@@ -342,7 +352,7 @@ function ProcessingItem({ podcast }: ProcessingItemProps) {
 }
 
 interface RecentPodcastItemProps {
-  podcast: Podcast;
+  podcast: PodcastListItem;
 }
 
 function RecentPodcastItem({ podcast }: RecentPodcastItemProps) {

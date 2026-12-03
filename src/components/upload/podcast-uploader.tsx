@@ -17,7 +17,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Progress } from '@/components/ui/progress';
 import { Card, CardContent } from '@/components/ui/card';
-import { showSuccess, showError, showLoading, dismissToast } from '@/lib/toast';
+import { showSuccess, showError } from '@/lib/toast';
 import { createClient } from '@/lib/supabase/client';
 import {
   uploadPodcastAudio,
@@ -41,9 +41,8 @@ interface PodcastUploaderProps {
 export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // Storage uploads cannot be aborted mid-flight, so "Cancel" marks the
-  // attempt as cancelled and the finished upload is discarded
-  const uploadAttemptRef = useRef(0);
+  // Aborts the in-flight upload when the user presses Cancel
+  const abortRef = useRef<AbortController | null>(null);
 
   // State
   const [state, setState] = useState<UploadState>('idle');
@@ -171,6 +170,11 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
 
   /**
    * Handle upload
+   *
+   * 1. Upload the file straight to private storage (real progress, cancellable)
+   * 2. Create the podcast record
+   * 3. Start transcription (returns immediately; processing runs server-side)
+   * 4. Go to the episode page, which shows live progress
    */
   const handleUpload = async () => {
     if (!file || !title.trim()) {
@@ -178,46 +182,32 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
       return;
     }
 
-    const attempt = ++uploadAttemptRef.current;
-    const isCancelled = () => uploadAttemptRef.current !== attempt;
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     setState('uploading');
     setProgress(0);
     setError(null);
 
-    // Show loading toast
-    const loadingToastId = showLoading('Uploading your podcast...');
-
-    // Simulate progress for UX (actual upload doesn't report progress easily)
-    const progressInterval = setInterval(() => {
-      setProgress((prev) => Math.min(prev + 10, 90));
-    }, 500);
-
     let uploadedPath: string | null = null;
 
     try {
-      // Get user ID from Supabase client
       const supabase = createClient();
       const { data: { user }, error: authError } = await supabase.auth.getUser();
-      
+
       if (authError || !user) {
-        throw new Error('Not authenticated');
+        throw new Error('Your session has expired. Please sign in again.');
       }
 
-      // Upload file to storage
-      const { path } = await uploadPodcastAudio(file, user.id);
+      const { path } = await uploadPodcastAudio(file, user.id, {
+        signal: controller.signal,
+        // Keep the last few percent for creating the record
+        onProgress: (percent) => setProgress(Math.min(95, Math.round(percent * 0.95))),
+      });
       uploadedPath = path;
 
-      if (isCancelled()) {
-        // User pressed Cancel while the file was uploading: discard it
-        await deletePodcastAudio(path).catch(() => undefined);
-        dismissToast(loadingToastId);
-        return;
-      }
+      if (controller.signal.aborted) throw new DOMException('Upload cancelled', 'AbortError');
 
-      setProgress(95);
-
-      // Create podcast record in database
       const response = await fetch('/api/podcasts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -237,71 +227,43 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
       const { data: podcast } = await response.json();
       uploadedPath = null; // Now owned by the podcast record
 
-      if (isCancelled()) {
-        // Cancelled after the record was created: remove record and audio
-        await fetch(`/api/podcasts/${podcast.id}`, { method: 'DELETE' }).catch(() => undefined);
-        dismissToast(loadingToastId);
-        return;
-      }
-
       setProgress(100);
       setState('success');
 
-      // Dismiss loading toast and show success
-      dismissToast(loadingToastId);
-      showSuccess('Upload complete!', 'Your podcast is now being processed.');
+      // Starting transcription is quick: the work happens server-side
+      const transcribe = await fetch('/api/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ podcastId: podcast.id }),
+      });
 
-      // Start transcription and then embedding (don't wait for it)
-      // We need to chain these calls because Vercel serverless functions
-      // can't do background work after returning a response
-      (async () => {
-        try {
-          const transcribeRes = await fetch('/api/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ podcastId: podcast.id }),
-          });
-          
-          if (transcribeRes.ok) {
-            const transcribeData = await transcribeRes.json();
-            
-            // After transcription completes, call embed endpoint
-            if (transcribeData.needsEmbedding) {
-              await fetch('/api/embed', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ podcastId: podcast.id }),
-              });
-            }
-          }
-        } catch (err) {
-          console.error('Failed to process podcast:', err);
-        }
-      })();
+      if (transcribe.ok) {
+        showSuccess('Upload complete!', 'Transcription has started. You can leave this page.');
+      } else {
+        const data = await transcribe.json().catch(() => ({}));
+        showError('Uploaded, but transcription did not start', data.error || 'Use "Try again" on the episode page.');
+      }
 
       onSuccess?.(podcast);
-
-      // Redirect to episode page after delay
-      setTimeout(() => {
-        router.push(`/episode/${podcast.id}`);
-      }, 2000);
+      router.push(`/episode/${podcast.id}`);
     } catch (err) {
       // Don't leave an orphaned file behind if creating the record failed
       if (uploadedPath) {
         await deletePodcastAudio(uploadedPath).catch(() => undefined);
       }
 
-      dismissToast(loadingToastId);
-      if (isCancelled()) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setState('selected');
+        setProgress(0);
+        return;
+      }
 
-      console.error('Upload error:', err);
-      setError(err instanceof Error ? err.message : 'Upload failed');
+      const message = err instanceof Error ? err.message : 'Upload failed';
+      setError(message);
       setState('error');
-
-      // Show error toast
-      showError('Upload failed', err instanceof Error ? err.message : 'Please try again');
+      showError('Upload failed', message);
     } finally {
-      clearInterval(progressInterval);
+      abortRef.current = null;
     }
   };
 
@@ -309,9 +271,7 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
    * Handle cancel upload
    */
   const handleCancel = () => {
-    uploadAttemptRef.current++;
-    setState('selected');
-    setProgress(0);
+    abortRef.current?.abort();
   };
 
   /**

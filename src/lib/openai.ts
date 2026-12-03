@@ -7,7 +7,10 @@
  * - RAG chat with context (gpt-4o-mini)
  */
 
+import 'server-only';
 import OpenAI from 'openai';
+import { getServerEnv } from '@/lib/env';
+import { logger } from '@/lib/logger';
 
 // ============================================
 // CLIENT INITIALIZATION (LAZY)
@@ -21,11 +24,11 @@ let _openai: OpenAI | null = null;
  */
 function getOpenAIClient(): OpenAI {
   if (!_openai) {
-    if (!process.env.OPENAI_API_KEY) {
-      throw new Error('OPENAI_API_KEY environment variable is not set');
-    }
     _openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
+      apiKey: getServerEnv().OPENAI_API_KEY,
+      // Fail fast instead of hanging a serverless function; withRetry() retries 429s
+      timeout: 60_000,
+      maxRetries: 1,
     });
   }
   return _openai;
@@ -109,20 +112,20 @@ async function withRetry<T>(
     } catch (error) {
       lastError = error as Error;
 
-      // Check if it's a rate limit error
-      const isRateLimit =
-        error instanceof Error &&
-        (error.message.includes('rate_limit') ||
-          error.message.includes('429') ||
-          error.message.includes('Rate limit'));
+      // Retry only rate limits and transient server errors
+      const status = (error as { status?: number }).status;
+      const isRetryable =
+        status === 429 ||
+        (typeof status === 'number' && status >= 500) ||
+        (error instanceof Error && /rate.?limit/i.test(error.message));
 
-      if (!isRateLimit || attempt === maxRetries - 1) {
+      if (!isRetryable || attempt === maxRetries - 1) {
         throw error;
       }
 
       // Exponential backoff
       const delay = BASE_RETRY_DELAY * Math.pow(2, attempt);
-      console.log(`Rate limited, retrying in ${delay}ms...`);
+      logger.warn('openai.retry', { attempt: attempt + 1, delayMs: delay, status });
       await sleep(delay);
     }
   }
@@ -161,7 +164,7 @@ export async function generateEmbedding(text: string): Promise<number[]> {
 
     return response.data[0].embedding;
   } catch (error) {
-    console.error('Generate embedding error:', error);
+    logger.error('openai.embedding_failed', { error });
 
     if (error instanceof OpenAIError) throw error;
 
@@ -230,7 +233,7 @@ export async function generateEmbeddings(texts: string[]): Promise<number[][]> {
         await sleep(100);
       }
     } catch (error) {
-      console.error('Batch embedding error:', error);
+      logger.error('openai.batch_embedding_failed', { error });
       throw new OpenAIError(
         `Failed to generate embeddings for batch ${i / EMBEDDING_BATCH_SIZE + 1}`,
         'BATCH_EMBEDDING_ERROR',
@@ -297,7 +300,7 @@ export async function generateSummary(transcript: string): Promise<string> {
 
     return summary.trim();
   } catch (error) {
-    console.error('Generate summary error:', error);
+    logger.error('openai.summary_failed', { error });
 
     if (error instanceof OpenAIError) throw error;
 
@@ -369,7 +372,7 @@ export async function extractTopics(transcript: string): Promise<string[]> {
       return [];
     }
   } catch (error) {
-    console.error('Extract topics error:', error);
+    logger.error('openai.topics_failed', { error });
     return [];
   }
 }
@@ -449,7 +452,7 @@ ${truncateToTokenLimit(context, MAX_CONTEXT_TOKENS)}`;
 
     return answer.trim();
   } catch (error) {
-    console.error('Chat with context error:', error);
+    logger.error('openai.chat_failed', { error });
 
     if (error instanceof OpenAIError) throw error;
 

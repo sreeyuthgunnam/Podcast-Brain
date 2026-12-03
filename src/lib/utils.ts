@@ -95,7 +95,8 @@ export function formatRelativeTime(dateString: string): string {
 /**
  * Truncate text to a maximum length
  */
-export function truncateText(text: string, maxLength: number): string {
+export function truncateText(text: string | null | undefined, maxLength: number): string {
+  if (!text) return '';
   if (text.length <= maxLength) return text;
   return text.slice(0, maxLength).trim() + '...';
 }

@@ -20,6 +20,7 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { type Database } from '@/types';
 import { safeRedirectPath } from '@/lib/safe-redirect';
+import { logger } from '@/lib/logger';
 
 /** Redirect to the login page with a known error code (never free text) */
 function loginWithError(origin: string, code: 'oauth' | 'exchange' | 'callback') {
@@ -45,7 +46,7 @@ export async function GET(request: NextRequest) {
   const errorDescription = requestUrl.searchParams.get('error_description');
 
   if (error) {
-    console.error('OAuth error:', error, errorDescription);
+    logger.warn('auth_callback.provider_error', { code: error, description: errorDescription?.slice(0, 200) });
     return loginWithError(requestUrl.origin, 'oauth');
   }
 
@@ -79,7 +80,7 @@ export async function GET(request: NextRequest) {
       const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
 
       if (exchangeError) {
-        console.error('Code exchange error:', exchangeError);
+        logger.warn('auth_callback.exchange_failed', { error: exchangeError });
         return loginWithError(requestUrl.origin, 'exchange');
       }
 
@@ -95,12 +96,12 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(successUrl);
 
     } catch (err) {
-      console.error('Auth callback error:', err);
+      logger.error('auth_callback.failed', { error: err });
       return loginWithError(requestUrl.origin, 'callback');
     }
   }
 
   // No code present - redirect to login with error
-  console.error('No code in callback URL');
+  logger.warn('auth_callback.missing_code');
   return loginWithError(requestUrl.origin, 'callback');
 }

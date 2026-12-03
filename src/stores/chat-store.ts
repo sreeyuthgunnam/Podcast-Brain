@@ -1,182 +1,143 @@
 /**
  * Chat Store (Zustand)
- * - Manages chat messages state
- * - Current podcast context (null = all podcasts)
- * - Loading/error state
- * - API integration for chat operations
+ * - Messages for the current conversation (one per podcast, or "all podcasts")
+ * - History is loaded from / saved to the server, so it survives reloads
+ * - Guards against responses arriving after the user switched conversation
  */
 
 import { create } from 'zustand';
 import { type ChatMessage } from '@/types';
 import { showError } from '@/lib/toast';
 
-// ============================================================================
-// Types
-// ============================================================================
-
 interface ChatState {
   messages: ChatMessage[];
   isLoading: boolean;
+  isLoadingHistory: boolean;
   error: string | null;
-  currentPodcastId: string | null; // null = chat across all podcasts
+  /** null = chat across all podcasts */
+  currentPodcastId: string | null;
 
-  // Actions
-  setMessages: (messages: ChatMessage[]) => void;
-  addMessage: (message: ChatMessage) => void;
-  setLoading: (loading: boolean) => void;
   setError: (error: string | null) => void;
-  setCurrentPodcastId: (id: string | null) => void;
-  clearMessages: () => void;
-
-  // Async actions
-  fetchHistory: (podcastId?: string) => Promise<void>;
+  /** Switch conversation and load its history */
+  openConversation: (podcastId: string | null) => Promise<void>;
   sendMessage: (content: string) => Promise<void>;
-  clearHistory: (podcastId?: string) => Promise<void>;
+  clearHistory: () => Promise<void>;
 }
 
-// ============================================================================
-// Store
-// ============================================================================
+function historyUrl(podcastId: string | null): string {
+  return podcastId
+    ? `/api/chat/history?podcastId=${encodeURIComponent(podcastId)}`
+    : '/api/chat/history';
+}
+
+async function readError(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = await response.json();
+    return data.error || fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   isLoading: false,
+  isLoadingHistory: false,
   error: null,
   currentPodcastId: null,
 
-  // ----------------------------------------------------------------------------
-  // Synchronous Actions
-  // ----------------------------------------------------------------------------
-
-  setMessages: (messages) => set({ messages }),
-
-  addMessage: (message) =>
-    set((state) => ({
-      messages: [...state.messages, message],
-    })),
-
-  setLoading: (loading) => set({ isLoading: loading }),
-
   setError: (error) => set({ error }),
 
-  setCurrentPodcastId: (id) => set({ currentPodcastId: id }),
+  openConversation: async (podcastId) => {
+    set({ currentPodcastId: podcastId, messages: [], error: null, isLoadingHistory: true });
 
-  clearMessages: () => set({ messages: [], error: null }),
+    try {
+      const response = await fetch(historyUrl(podcastId), { cache: 'no-store' });
+      if (!response.ok) throw new Error(await readError(response, 'Failed to load chat history'));
+      const data = (await response.json()) as { messages: ChatMessage[] };
 
-  // ----------------------------------------------------------------------------
-  // Async Actions
-  // ----------------------------------------------------------------------------
-
-  /**
-   * Fetch chat history from API
-   * Note: We don't persist chat history to DB, so just clear messages on load
-   */
-  fetchHistory: async (_podcastId?: string) => {
-    const { setLoading, setError, setMessages } = get();
-
-    setLoading(true);
-    setError(null);
-
-    // Chat history is not persisted, start fresh
-    setMessages([]);
-    setLoading(false);
+      // Ignore if the user switched conversation meanwhile
+      if (get().currentPodcastId !== podcastId) return;
+      set({ messages: data.messages ?? [] });
+    } catch (error) {
+      if (get().currentPodcastId !== podcastId) return;
+      set({ error: error instanceof Error ? error.message : 'Failed to load chat history' });
+    } finally {
+      if (get().currentPodcastId === podcastId) set({ isLoadingHistory: false });
+    }
   },
 
-  /**
-   * Send a message and get AI response
-   */
-  sendMessage: async (content: string) => {
-    const { currentPodcastId, messages, addMessage, setLoading, setError } = get();
+  sendMessage: async (content) => {
+    const text = content.trim();
+    if (!text || get().isLoading) return;
 
-    // Don't send empty messages
-    if (!content.trim()) {
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-
-    // Create optimistic user message
-    const userMessage: ChatMessage = {
+    const podcastId = get().currentPodcastId;
+    const optimistic: ChatMessage = {
       id: `temp-${Date.now()}`,
-      user_id: '', // Will be set by server
-      podcast_id: currentPodcastId,
+      user_id: '',
+      podcast_id: podcastId,
       role: 'user',
-      content: content.trim(),
+      content: text,
       sources: null,
       created_at: new Date().toISOString(),
     };
 
-    // Optimistically add user message
-    addMessage(userMessage);
+    set((state) => ({ messages: [...state.messages, optimistic], isLoading: true, error: null }));
 
     try {
-      // Prepare conversation history (last 10 messages for context)
-      const history = messages.slice(-10).map((msg) => ({
-        role: msg.role,
-        content: msg.content.slice(0, 4000),
-      }));
-
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: content.trim(),
-          // Omit when chatting across all podcasts (null is not a podcast id)
-          ...(currentPodcastId ? { podcastId: currentPodcastId } : {}),
-          history,
+          message: text,
+          // Omit for the "all podcasts" conversation
+          ...(podcastId ? { podcastId } : {}),
         }),
       });
 
       if (!response.ok) {
-        let errorMessage = 'Failed to send message';
-        try {
-          const data = await response.json();
-          errorMessage = data.error || errorMessage;
-        } catch {
-          // Response wasn't JSON
-        }
-        throw new Error(errorMessage);
+        throw new Error(await readError(response, 'Failed to send message'));
       }
 
       const data = await response.json();
+      if (get().currentPodcastId !== podcastId) return;
 
-      // Add assistant response
-      const assistantMessage: ChatMessage = {
+      const reply: ChatMessage = {
         id: data.id || `assistant-${Date.now()}`,
-        user_id: '', // Set by server
-        podcast_id: currentPodcastId,
+        user_id: '',
+        podcast_id: podcastId,
         role: 'assistant',
-        content: data.response || data.message || 'No response received',
+        content: data.response || 'No response received',
         sources: data.sources || null,
         created_at: new Date().toISOString(),
       };
 
-      addMessage(assistantMessage);
+      set((state) => ({ messages: [...state.messages, reply] }));
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Failed to send message';
-      setError(errorMessage);
-      showError('Failed to send message', errorMessage);
-      console.error('Failed to send message:', error);
-
-      // Remove the optimistic user message on error
-      set((state) => ({
-        messages: state.messages.filter((msg) => msg.id !== userMessage.id),
-      }));
+      const message = error instanceof Error ? error.message : 'Failed to send message';
+      if (get().currentPodcastId === podcastId) {
+        set((state) => ({
+          error: message,
+          messages: state.messages.filter((m) => m.id !== optimistic.id),
+        }));
+      }
+      showError('Failed to send message', message);
     } finally {
-      setLoading(false);
+      if (get().currentPodcastId === podcastId) set({ isLoading: false });
     }
   },
 
-  /**
-   * Clear chat history (local only, not persisted)
-   */
-  clearHistory: async (_podcastId?: string) => {
-    const { clearMessages } = get();
-    // Just clear local messages - chat is not persisted
-    clearMessages();
+  clearHistory: async () => {
+    const podcastId = get().currentPodcastId;
+    const previous = get().messages;
+    set({ messages: [], error: null });
+
+    try {
+      const response = await fetch(historyUrl(podcastId), { method: 'DELETE' });
+      if (!response.ok) throw new Error(await readError(response, 'Failed to clear chat'));
+    } catch (error) {
+      if (get().currentPodcastId === podcastId) set({ messages: previous });
+      showError('Failed to clear chat', error instanceof Error ? error.message : 'Please try again.');
+    }
   },
 }));

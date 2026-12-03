@@ -1,49 +1,48 @@
 /**
  * Episode Detail Page (Server Component)
- * - Fetches podcast by ID
- * - Verifies ownership
- * - Desktop: Two column layout (content + chat sidebar)
- * - Mobile: Tabbed interface
+ * - Fetches the podcast (RLS + explicit ownership check)
+ * - Desktop: two columns (content + chat); mobile: tabs
+ * - ?t=<seconds> opens the audio at that position (used by chat citations)
  */
 
 import { Metadata } from 'next';
 import { notFound } from 'next/navigation';
+import { z } from 'zod';
 import { createClient } from '@/lib/supabase/server';
 import { EpisodePageClient } from './episode-page-client';
 
 interface EpisodePageProps {
-  params: Promise<{
-    id: string;
-  }>;
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ t?: string }>;
 }
+
+const idSchema = z.string().uuid();
 
 export async function generateMetadata({ params }: EpisodePageProps): Promise<Metadata> {
   const { id } = await params;
-  const supabase = await createClient();
+  if (!idSchema.safeParse(id).success) return { title: 'Episode Not Found' };
 
+  const supabase = await createClient();
   const { data: podcast } = await supabase
     .from('podcasts')
-    .select('title, summary')
+    .select('title')
     .eq('id', id)
-    .single();
+    .maybeSingle();
 
-  if (!podcast) {
-    return {
-      title: 'Episode Not Found',
-    };
-  }
-
+  // Titles only: summaries are private and pages are not indexed anyway
   return {
-    title: podcast.title,
-    description: podcast.summary || `Listen to and chat with "${podcast.title}" on Podcast Brain.`,
+    title: podcast?.title ?? 'Episode Not Found',
+    robots: { index: false, follow: false },
   };
 }
 
-export default async function EpisodePage({ params }: EpisodePageProps) {
+export default async function EpisodePage({ params, searchParams }: EpisodePageProps) {
   const { id } = await params;
+  const { t } = await searchParams;
+  if (!idSchema.safeParse(id).success) notFound();
+
   const supabase = await createClient();
 
-  // Get current user
   const {
     data: { user },
   } = await supabase.auth.getUser();
@@ -52,32 +51,28 @@ export default async function EpisodePage({ params }: EpisodePageProps) {
     notFound();
   }
 
-  // Fetch podcast with ownership check
   const { data: podcast, error } = await supabase
     .from('podcasts')
     .select('*')
     .eq('id', id)
     .single();
 
-  if (error || !podcast) {
+  if (error || !podcast || podcast.user_id !== user.id) {
     notFound();
   }
 
-  // Verify ownership
-  if (podcast.user_id !== user.id) {
-    notFound();
-  }
-
-  // Get chunk count for this podcast
   const { count: chunkCount } = await supabase
     .from('podcast_chunks')
-    .select('*', { count: 'exact', head: true })
+    .select('id', { count: 'exact', head: true })
     .eq('podcast_id', id);
+
+  const initialTime = t && /^\d{1,6}$/.test(t) ? Number(t) : null;
 
   return (
     <EpisodePageClient
       podcast={podcast}
       chunkCount={chunkCount || 0}
+      initialTime={initialTime}
     />
   );
 }

@@ -27,6 +27,8 @@ interface ProcessingStatusProps {
   onRetry?: () => void;
   podcastId?: string;
   updatedAt?: string;
+  /** True when an AssemblyAI job is tracked (progress is then known, not guessed) */
+  hasJob?: boolean;
 }
 
 interface Step {
@@ -168,6 +170,7 @@ export function ProcessingStatus({
   onRetry,
   podcastId,
   updatedAt,
+  hasJob = false,
 }: ProcessingStatusProps) {
   const [showConfetti, setShowConfetti] = useState(false);
   const [isStuck, setIsStuck] = useState(false);
@@ -176,10 +179,12 @@ export function ProcessingStatus({
   const currentStepIndex = getStepIndex(status);
 
   useEffect(() => {
-    if ((status === 'processing' || status === 'transcribing') && updatedAt) {
-      // Indexing normally finishes within minutes; transcription of long
-      // episodes can take longer (the server allows a retry after 15 min)
-      const stuckAfter = status === 'processing' ? 2 * 60 * 1000 : 15 * 60 * 1000;
+    // Tracked AssemblyAI jobs report their own progress, so only untracked
+    // (legacy) transcriptions can be "stuck". Abandoned indexing is resumed
+    // by the server after 5 minutes; offer a manual retry after 10.
+    const canBeStuck = status === 'processing' || (status === 'transcribing' && !hasJob);
+    if (canBeStuck && updatedAt) {
+      const stuckAfter = status === 'processing' ? 10 * 60 * 1000 : 15 * 60 * 1000;
       const checkStuck = () => {
         const lastUpdate = new Date(updatedAt).getTime();
         setIsStuck(Date.now() - lastUpdate > stuckAfter);
@@ -190,7 +195,7 @@ export function ProcessingStatus({
     } else {
       setIsStuck(false);
     }
-  }, [status, updatedAt]);
+  }, [status, updatedAt, hasJob]);
 
   useEffect(() => {
     if (status === 'ready') {

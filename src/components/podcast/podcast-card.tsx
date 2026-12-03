@@ -30,10 +30,10 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { cn, formatRelativeTime, truncateText } from '@/lib/utils';
-import type { Podcast, PodcastStatus } from '@/types';
+import type { PodcastListItem, PodcastStatus } from '@/types';
 
 interface PodcastCardProps {
-  podcast: Podcast;
+  podcast: PodcastListItem;
   onDelete?: (id: string) => void;
 }
 

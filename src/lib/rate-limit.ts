@@ -8,6 +8,7 @@
 
 import { NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { logger } from '@/lib/logger';
 
 export type RateLimitedAction = 'transcribe' | 'index' | 'chat';
 
@@ -30,7 +31,7 @@ export async function enforceRateLimit(
   const { data, error } = await supabase.rpc('consume_rate_limit', { p_action: action });
 
   if (error) {
-    console.error(`[RateLimit] consume_rate_limit failed for ${action}:`, error.message);
+    logger.error('rate_limit.check_failed', { action, error });
     return NextResponse.json(
       {
         success: false,
