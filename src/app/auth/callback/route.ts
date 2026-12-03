@@ -1,51 +1,57 @@
 /**
  * Auth Callback Route
- * 
+ *
  * Handles OAuth callbacks and email confirmations from Supabase Auth.
- * 
+ *
  * This route is called when:
  * 1. User signs in with OAuth (Google, GitHub)
  * 2. User confirms their email after signing up
  * 3. User clicks password reset link
- * 
+ *
  * Flow:
  * 1. Extract the 'code' from URL search params
  * 2. Exchange code for session using Supabase
- * 3. Redirect to /dashboard on success (or redirectTo if specified)
- * 4. Redirect to /login?error=... on failure
+ * 3. Redirect to /dashboard on success (or a same-site redirectTo path)
+ * 4. Redirect to /login?error=<code> on failure
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { type Database } from '@/types';
+import { safeRedirectPath } from '@/lib/safe-redirect';
+
+/** Redirect to the login page with a known error code (never free text) */
+function loginWithError(origin: string, code: 'oauth' | 'exchange' | 'callback') {
+  const loginUrl = new URL('/login', origin);
+  loginUrl.searchParams.set('error', code);
+  return NextResponse.redirect(loginUrl);
+}
 
 export async function GET(request: NextRequest) {
   const requestUrl = new URL(request.url);
-  
+
   // Get the authorization code from the URL
   const code = requestUrl.searchParams.get('code');
-  
-  // Get optional redirect destination
-  const redirectTo = requestUrl.searchParams.get('redirectTo') || '/dashboard';
-  
+
+  // Only same-site paths are allowed, so this cannot become an open redirect
+  const redirectTo = safeRedirectPath(requestUrl.searchParams.get('redirectTo'));
+
   // Get the type of auth callback (for password recovery)
   const type = requestUrl.searchParams.get('type');
-  
+
   // Handle error from OAuth provider
   const error = requestUrl.searchParams.get('error');
   const errorDescription = requestUrl.searchParams.get('error_description');
-  
+
   if (error) {
     console.error('OAuth error:', error, errorDescription);
-    const loginUrl = new URL('/login', requestUrl.origin);
-    loginUrl.searchParams.set('error', errorDescription || error);
-    return NextResponse.redirect(loginUrl);
+    return loginWithError(requestUrl.origin, 'oauth');
   }
 
   if (code) {
     const cookieStore = await cookies();
-    
+
     const supabase = createServerClient<Database>(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
@@ -71,12 +77,10 @@ export async function GET(request: NextRequest) {
     try {
       // Exchange the code for a session
       const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
-      
+
       if (exchangeError) {
         console.error('Code exchange error:', exchangeError);
-        const loginUrl = new URL('/login', requestUrl.origin);
-        loginUrl.searchParams.set('error', exchangeError.message);
-        return NextResponse.redirect(loginUrl);
+        return loginWithError(requestUrl.origin, 'exchange');
       }
 
       // Handle password recovery redirect
@@ -86,21 +90,17 @@ export async function GET(request: NextRequest) {
         return NextResponse.redirect(resetUrl);
       }
 
-      // Successful authentication - redirect to dashboard or specified URL
+      // Successful authentication - redirect to dashboard or specified path
       const successUrl = new URL(redirectTo, requestUrl.origin);
       return NextResponse.redirect(successUrl);
-      
+
     } catch (err) {
       console.error('Auth callback error:', err);
-      const loginUrl = new URL('/login', requestUrl.origin);
-      loginUrl.searchParams.set('error', 'Authentication failed. Please try again.');
-      return NextResponse.redirect(loginUrl);
+      return loginWithError(requestUrl.origin, 'callback');
     }
   }
 
   // No code present - redirect to login with error
   console.error('No code in callback URL');
-  const loginUrl = new URL('/login', requestUrl.origin);
-  loginUrl.searchParams.set('error', 'Invalid authentication callback');
-  return NextResponse.redirect(loginUrl);
+  return loginWithError(requestUrl.origin, 'callback');
 }

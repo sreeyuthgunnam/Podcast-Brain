@@ -12,6 +12,14 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { signIn } from '@/lib/auth';
+import { safeRedirectPath } from '@/lib/safe-redirect';
+
+// Only known codes are displayed, so the URL cannot inject arbitrary text
+const URL_ERROR_MESSAGES: Record<string, string> = {
+  oauth: 'Sign-in was cancelled or failed. Please try again.',
+  exchange: 'This sign-in link is invalid or has expired. Please try again.',
+  callback: 'Authentication failed. Please try again.',
+};
 
 const loginSchema = z.object({
   email: z.string().min(1, 'Email is required').email('Please enter a valid email address'),
@@ -26,8 +34,12 @@ export function LoginForm() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const redirectTo = searchParams.get('redirectTo') || '/dashboard';
-  const urlError = searchParams.get('error');
+  // Only same-site paths: blocks open redirects and javascript: URLs
+  const redirectTo = safeRedirectPath(searchParams.get('redirectTo'));
+  const urlErrorCode = searchParams.get('error');
+  const urlError = urlErrorCode
+    ? URL_ERROR_MESSAGES[urlErrorCode] ?? URL_ERROR_MESSAGES.callback
+    : null;
 
   const {
     register,

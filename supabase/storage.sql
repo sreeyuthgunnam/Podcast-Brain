@@ -3,137 +3,84 @@
 -- ============================================
 -- Run this in the Supabase SQL Editor AFTER running schema.sql
 -- https://supabase.com/dashboard/project/YOUR_PROJECT/sql
+--
+-- The bucket is PRIVATE. Users can only read, upload and delete files in
+-- their own folder ({user_id}/...). The server creates short-lived signed
+-- URLs when it needs to hand a file to AssemblyAI.
 -- ============================================
 
 -- ============================================
 -- 1. CREATE STORAGE BUCKET
 -- ============================================
 
--- Delete existing bucket if you need to recreate (uncomment if needed)
--- DELETE FROM storage.objects WHERE bucket_id = 'podcasts';
--- DELETE FROM storage.buckets WHERE id = 'podcasts';
-
--- Create the podcasts bucket for audio files
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
-  'podcasts',
-  'podcasts',
-  false, -- Private bucket (authenticated access only)
+  'podcast-audio',
+  'podcast-audio',
+  false, -- Private: never make this public, uploads are personal
   104857600, -- 100MB in bytes (100 * 1024 * 1024)
   ARRAY[
-    'audio/mpeg',      -- MP3 files
-    'audio/mp3',       -- MP3 (alternative MIME)
-    'audio/wav',       -- WAV files
-    'audio/wave',      -- WAV (alternative MIME)
-    'audio/x-wav',     -- WAV (alternative MIME)
-    'audio/mp4',       -- M4A/MP4 audio
-    'audio/x-m4a',     -- M4A (alternative MIME)
-    'audio/aac',       -- AAC files
-    'audio/ogg',       -- OGG files
-    'audio/webm',      -- WebM audio
-    'audio/flac'       -- FLAC files (bonus format)
+    'audio/mpeg', 'audio/mp3',
+    'audio/wav', 'audio/wave', 'audio/x-wav',
+    'audio/mp4', 'audio/x-m4a',
+    'audio/ogg', 'audio/webm'
   ]
 )
 ON CONFLICT (id) DO UPDATE SET
-  public = EXCLUDED.public,
+  public = false,
   file_size_limit = EXCLUDED.file_size_limit,
   allowed_mime_types = EXCLUDED.allowed_mime_types;
 
 -- ============================================
--- 2. DROP EXISTING POLICIES (for clean recreation)
+-- 2. STORAGE RLS POLICIES (owner-only)
 -- ============================================
 
-DROP POLICY IF EXISTS "Users can upload podcast audio" ON storage.objects;
-DROP POLICY IF EXISTS "Users can view own podcast audio" ON storage.objects;
-DROP POLICY IF EXISTS "Users can update own podcast audio" ON storage.objects;
-DROP POLICY IF EXISTS "Users can delete own podcast audio" ON storage.objects;
+DROP POLICY IF EXISTS "podcast-audio: owner can read" ON storage.objects;
+DROP POLICY IF EXISTS "podcast-audio: owner can upload" ON storage.objects;
+DROP POLICY IF EXISTS "podcast-audio: owner can delete" ON storage.objects;
+
+-- Read/download (also required to create signed URLs)
+CREATE POLICY "podcast-audio: owner can read"
+  ON storage.objects FOR SELECT
+  TO authenticated
+  USING (
+    bucket_id = 'podcast-audio'
+    AND (storage.foldername(name))[1] = auth.uid()::text
+  );
+
+-- Upload into own folder, max 100 files per user
+CREATE POLICY "podcast-audio: owner can upload"
+  ON storage.objects FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    bucket_id = 'podcast-audio'
+    AND (storage.foldername(name))[1] = auth.uid()::text
+    AND (
+      SELECT count(*) FROM storage.objects o
+      WHERE o.bucket_id = 'podcast-audio'
+        AND (storage.foldername(o.name))[1] = auth.uid()::text
+    ) < 100
+  );
+
+-- Delete own files
+CREATE POLICY "podcast-audio: owner can delete"
+  ON storage.objects FOR DELETE
+  TO authenticated
+  USING (
+    bucket_id = 'podcast-audio'
+    AND (storage.foldername(name))[1] = auth.uid()::text
+  );
 
 -- ============================================
--- 3. CREATE STORAGE RLS POLICIES
+-- 3. VERIFY SETUP
 -- ============================================
 
--- Policy: Users can upload audio files to their own folder
--- File path format: {user_id}/{filename}
-CREATE POLICY "Users can upload podcast audio"
-ON storage.objects
-FOR INSERT
-TO authenticated
-WITH CHECK (
-  bucket_id = 'podcasts'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-);
+-- public must be false
+SELECT id, name, public, file_size_limit, allowed_mime_types
+FROM storage.buckets
+WHERE id = 'podcast-audio';
 
--- Policy: Users can view/download their own audio files
-CREATE POLICY "Users can view own podcast audio"
-ON storage.objects
-FOR SELECT
-TO authenticated
-USING (
-  bucket_id = 'podcasts'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-);
-
--- Policy: Users can update their own audio files
-CREATE POLICY "Users can update own podcast audio"
-ON storage.objects
-FOR UPDATE
-TO authenticated
-USING (
-  bucket_id = 'podcasts'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-)
-WITH CHECK (
-  bucket_id = 'podcasts'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-);
-
--- Policy: Users can delete their own audio files
-CREATE POLICY "Users can delete own podcast audio"
-ON storage.objects
-FOR DELETE
-TO authenticated
-USING (
-  bucket_id = 'podcasts'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-);
-
--- ============================================
--- 4. VERIFY SETUP
--- ============================================
-
--- Check bucket was created
-SELECT id, name, public, file_size_limit, allowed_mime_types 
-FROM storage.buckets 
-WHERE id = 'podcasts';
-
--- Check policies were created
-SELECT policyname, permissive, roles, cmd, qual, with_check
-FROM pg_policies 
-WHERE tablename = 'objects' 
-AND schemaname = 'storage'
-AND policyname LIKE '%podcast%';
-
--- ============================================
--- STORAGE SETUP COMPLETE!
--- ============================================
---
--- Bucket: podcasts
--- - Private (authenticated access only)
--- - 100MB file size limit
--- - Audio files only (MP3, WAV, M4A, AAC, OGG, WebM, FLAC)
---
--- File path convention:
--- {user_id}/{podcast_id}/{filename}
--- Example: 550e8400-e29b-41d4-a716-446655440000/episode-1.mp3
---
--- Usage in code:
--- const { data, error } = await supabase.storage
---   .from('podcasts')
---   .upload(`${userId}/${podcastId}/${file.name}`, file);
---
--- Get public URL (signed, time-limited):
--- const { data } = await supabase.storage
---   .from('podcasts')
---   .createSignedUrl(`${userId}/${podcastId}/${filename}`, 3600);
---
--- ============================================
+-- Every policy should check auth.uid(); none should allow anonymous reads
+SELECT policyname, roles, cmd, qual, with_check
+FROM pg_policies
+WHERE schemaname = 'storage' AND tablename = 'objects';

@@ -1,9 +1,9 @@
 /**
  * Chat API Route
  * POST: RAG-powered chat with podcast content
- * - Receives user message
+ * - Receives user message (+ recent history for follow-up questions)
  * - Generates embedding for query
- * - Searches similar chunks in pgvector
+ * - Searches the user's own chunks in pgvector
  * - Constructs prompt with context
  * - Returns response from OpenAI
  */
@@ -13,15 +13,30 @@ import { z } from 'zod';
 import { createClient } from '@/lib/supabase/server';
 import { searchSimilarChunks } from '@/lib/vectors';
 import { chatWithContext } from '@/lib/openai';
+import { enforceRateLimit } from '@/lib/rate-limit';
 
 // ============================================
 // VALIDATION
 // ============================================
 
 const chatRequestSchema = z.object({
-  message: z.string().min(1, 'Message is required').max(2000, 'Message too long'),
-  podcastId: z.string().uuid('Invalid podcast ID').optional(),
+  message: z.string().trim().min(1, 'Message is required').max(2000, 'Message too long'),
+  // null/omitted = search across all of the user's podcasts
+  podcastId: z.string().uuid('Invalid podcast ID').nullish(),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        // Long assistant answers are trimmed rather than rejected
+        content: z.string().max(20000).transform((text) => text.slice(0, 4000)),
+      })
+    )
+    .max(10)
+    .optional(),
 });
+
+/** Cosine similarity cut-off for text-embedding-3-small */
+const SIMILARITY_THRESHOLD = 0.3;
 
 // ============================================
 // POST /api/chat
@@ -62,13 +77,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { message, podcastId } = body;
+    const { message, podcastId, history } = body;
 
-    // Search for relevant chunks
-    const searchResults = await searchSimilarChunks(message, user.id, {
-      podcastId,
+    // Per-user limit (OpenAI embeddings + chat completion per message)
+    const limited = await enforceRateLimit(supabase, 'chat');
+    if (limited) return limited;
+
+    // Search for relevant chunks (always scoped to the signed-in user)
+    const searchResults = await searchSimilarChunks(message, {
+      podcastId: podcastId ?? undefined,
       limit: 5,
-      similarityThreshold: 0.5,
+      similarityThreshold: SIMILARITY_THRESHOLD,
     });
 
     // If no relevant content found
@@ -85,7 +104,7 @@ export async function POST(request: NextRequest) {
       .join('\n\n');
 
     // Generate response with OpenAI
-    const response = await chatWithContext(message, context);
+    const response = await chatWithContext(message, context, history);
 
     // Format sources for response
     const sources = searchResults.map((r) => ({
@@ -103,7 +122,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('[Chat] Error:', error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to process chat' },
+      { error: 'Failed to process chat. Please try again.' },
       { status: 500 }
     );
   }

@@ -1,17 +1,24 @@
 /**
  * Reindex API Route
- * POST: Retry indexing for stuck podcasts
- * 
- * This endpoint is specifically designed for podcasts that got stuck
- * in 'processing' status due to Vercel function timeouts or other issues.
+ * POST: Retry indexing for stuck or failed podcasts
+ *
+ * Used for podcasts that already have a transcript but whose indexing
+ * failed or got stuck in 'processing' (e.g. a Vercel function timeout).
+ * Re-running only the embedding step avoids paying for transcription again.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { createClient } from '@/lib/supabase/server';
 import { indexPodcastChunks, getChunkCount } from '@/lib/vectors';
+import { enforceRateLimit } from '@/lib/rate-limit';
 
 // Increase timeout for embedding generation
-export const maxDuration = 60; // 60 seconds (Vercel Pro)
+export const maxDuration = 60;
+
+const reindexRequestSchema = z.object({
+  podcastId: z.string().uuid('Invalid podcast ID'),
+});
 
 export async function POST(request: NextRequest) {
   try {
@@ -31,20 +38,19 @@ export async function POST(request: NextRequest) {
     }
 
     // Parse request body
-    const body = await request.json();
-    const { podcastId } = body;
-
-    if (!podcastId) {
+    const parsed = reindexRequestSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
       return NextResponse.json(
-        { success: false, error: 'Missing podcastId' },
+        { success: false, error: 'Invalid podcastId' },
         { status: 400 }
       );
     }
+    const { podcastId } = parsed.data;
 
     // Fetch podcast and verify ownership
     const { data: podcast, error: fetchError } = await supabase
       .from('podcasts')
-      .select('id, user_id, status, title, transcript')
+      .select('id, user_id, status, transcript')
       .eq('id', podcastId)
       .single();
 
@@ -58,7 +64,7 @@ export async function POST(request: NextRequest) {
     // Verify ownership
     if (podcast.user_id !== user.id) {
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: You do not own this podcast' },
+        { success: false, error: 'Forbidden' },
         { status: 403 }
       );
     }
@@ -74,40 +80,40 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log(`[Reindex] Starting reindex for podcast: ${podcast.title} (${podcastId})`);
+    // Per-user daily limit (OpenAI embeddings)
+    const limited = await enforceRateLimit(supabase, 'index');
+    if (limited) return limited;
 
-    // Delete existing chunks (if any) to start fresh
-    const { error: deleteError } = await supabase
-      .from('podcast_chunks')
-      .delete()
-      .eq('podcast_id', podcastId);
+    console.log(`[Reindex] Starting reindex for podcast ${podcastId}`);
 
-    if (deleteError) {
-      console.error('[Reindex] Failed to delete existing chunks:', deleteError);
-      // Continue anyway - might be first time indexing
-    }
+    await supabase
+      .from('podcasts')
+      .update({
+        status: 'processing',
+        error_message: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', podcastId);
 
-    // Index the podcast chunks
+    // Index the podcast chunks (replaces any existing chunks)
     try {
       await indexPodcastChunks(podcastId, user.id);
     } catch (indexError) {
       console.error('[Reindex] Indexing failed:', indexError);
-      
-      // Update status to ready with error message
+
       await supabase
         .from('podcasts')
         .update({
-          status: 'ready',
-          error_message: 'Indexing failed - chat may not work.',
+          status: 'error',
+          error_message: 'Indexing failed. Please try again.',
           updated_at: new Date().toISOString(),
         })
         .eq('id', podcastId);
 
-      return NextResponse.json({
-        success: true,
-        warning: 'Indexing failed, but podcast is now viewable. Chat may not work.',
-        chunksCreated: 0,
-      });
+      return NextResponse.json(
+        { success: false, error: 'Indexing failed. Please try again.' },
+        { status: 500 }
+      );
     }
 
     // Get chunk count for response
@@ -137,10 +143,7 @@ export async function POST(request: NextRequest) {
     console.error('[Reindex] Unexpected error:', error);
 
     return NextResponse.json(
-      {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to reindex podcast',
-      },
+      { success: false, error: 'Failed to reindex podcast' },
       { status: 500 }
     );
   }

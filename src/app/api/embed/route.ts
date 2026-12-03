@@ -7,14 +7,27 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { createClient } from '@/lib/supabase/server';
 import { indexPodcastChunks, getChunkCount } from '@/lib/vectors';
+import { enforceRateLimit } from '@/lib/rate-limit';
+
+// Embedding a long transcript can take a while
+export const maxDuration = 60;
+
+const embedRequestSchema = z.object({
+  podcastId: z.string().uuid('Invalid podcast ID'),
+});
 
 // ============================================================================
 // POST /api/embed - Index podcast for vector search
 // ============================================================================
 
 export async function POST(request: NextRequest) {
+  // Parsed once up front so the error handler below can still use it
+  // (the request body can only be read once)
+  let podcastId: string | undefined;
+
   try {
     const supabase = await createClient();
 
@@ -32,15 +45,14 @@ export async function POST(request: NextRequest) {
     }
 
     // Parse request body
-    const body = await request.json();
-    const { podcastId } = body;
-
-    if (!podcastId) {
+    const parsed = embedRequestSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
       return NextResponse.json(
-        { success: false, error: 'Missing podcastId' },
+        { success: false, error: 'Invalid podcastId' },
         { status: 400 }
       );
     }
+    podcastId = parsed.data.podcastId;
 
     // Fetch podcast and verify ownership
     const { data: podcast, error: fetchError } = await supabase
@@ -50,6 +62,7 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (fetchError || !podcast) {
+      podcastId = undefined;
       return NextResponse.json(
         { success: false, error: 'Podcast not found' },
         { status: 404 }
@@ -58,15 +71,17 @@ export async function POST(request: NextRequest) {
 
     // Verify ownership
     if (podcast.user_id !== user.id) {
+      podcastId = undefined;
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: You do not own this podcast' },
+        { success: false, error: 'Forbidden' },
         { status: 403 }
       );
     }
 
     // Verify podcast has transcript (status should be 'processing' or later)
-    const validStatuses = ['processing', 'completed', 'ready'];
+    const validStatuses = ['processing', 'ready'];
     if (!validStatuses.includes(podcast.status)) {
+      podcastId = undefined;
       return NextResponse.json(
         {
           success: false,
@@ -74,6 +89,13 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       );
+    }
+
+    // Per-user daily limit (OpenAI embeddings)
+    const limited = await enforceRateLimit(supabase, 'index');
+    if (limited) {
+      podcastId = undefined;
+      return limited;
     }
 
     // Update status to 'processing' if not already
@@ -84,7 +106,7 @@ export async function POST(request: NextRequest) {
         .eq('id', podcastId);
     }
 
-    console.log(`Starting indexing for podcast: ${podcast.title} (${podcastId})`);
+    console.log(`Starting indexing for podcast ${podcastId}`);
 
     // Index the podcast chunks
     await indexPodcastChunks(podcastId, user.id);
@@ -114,31 +136,25 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('Embedding error:', error);
 
-    // Try to update podcast status to error
-    try {
-      const supabase = await createClient();
-      const body = await request.clone().json();
-      const { podcastId } = body;
-
-      if (podcastId) {
+    // Mark the podcast as failed so the UI offers "Try again"
+    // instead of showing "Processing" forever
+    if (podcastId) {
+      try {
+        const supabase = await createClient();
         await supabase
           .from('podcasts')
           .update({
             status: 'error',
-            error_message:
-              error instanceof Error ? error.message : 'Failed to index podcast',
+            error_message: 'Indexing failed. Please try again.',
           })
           .eq('id', podcastId);
+      } catch (updateError) {
+        console.error('Failed to update error status:', updateError);
       }
-    } catch (updateError) {
-      console.error('Failed to update error status:', updateError);
     }
 
     return NextResponse.json(
-      {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to index podcast',
-      },
+      { success: false, error: 'Failed to index podcast' },
       { status: 500 }
     );
   }

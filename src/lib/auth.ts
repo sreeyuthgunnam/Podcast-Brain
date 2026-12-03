@@ -17,6 +17,7 @@
  */
 
 import { createClient } from '@/lib/supabase/client';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 import { type User } from '@/types';
 
 // ============================================
@@ -77,31 +78,7 @@ export async function signUp(
       throw error;
     }
 
-    // If we have a user and session, manually create the profile
-    // This handles cases where the database trigger might not be set up yet
-    if (data.user && data.session) {
-      try {
-        // Use type assertion for Supabase client without strict typing
-        const { error: profileError } = await (supabase
-          .from('users') as ReturnType<typeof supabase.from>)
-          .upsert({
-            id: data.user.id,
-            email: data.user.email!,
-            full_name: fullName || null,
-            avatar_url: null,
-          } as Record<string, unknown>, {
-            onConflict: 'id'
-          });
-        
-        if (profileError) {
-          console.warn('Profile creation warning:', profileError.message);
-          // Don't throw - the trigger might handle it
-        }
-      } catch (profileErr) {
-        console.warn('Profile creation attempt failed:', profileErr);
-        // Continue anyway - profile might be created by trigger
-      }
-    }
+    // The profile row is created by the handle_new_user() database trigger
 
     return {
       data: {
@@ -176,7 +153,7 @@ export async function signInWithGoogle(
     const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: `${window.location.origin}/auth/callback?redirectTo=${encodeURIComponent(redirectTo)}`,
+        redirectTo: `${window.location.origin}/auth/callback?redirectTo=${encodeURIComponent(safeRedirectPath(redirectTo))}`,
         queryParams: {
           access_type: 'offline',
           prompt: 'consent',
@@ -219,7 +196,7 @@ export async function signInWithGitHub(
     const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'github',
       options: {
-        redirectTo: `${window.location.origin}/auth/callback?redirectTo=${encodeURIComponent(redirectTo)}`,
+        redirectTo: `${window.location.origin}/auth/callback?redirectTo=${encodeURIComponent(safeRedirectPath(redirectTo))}`,
       },
     });
 
@@ -243,9 +220,9 @@ export async function signInWithGitHub(
 /**
  * Sign out the current user
  * 
- * Uses 'local' scope for faster logout - only clears local session
- * without making a network request to invalidate the server session.
- * This provides instant feedback while still being secure.
+ * Uses 'local' scope: revokes this device's session on the server
+ * (Supabase calls /logout?scope=local) and clears it locally, while leaving
+ * the user's sessions on other devices signed in.
  * 
  * @returns Auth response or error
  */
@@ -253,7 +230,7 @@ export async function signOut(): Promise<AuthResponse<null>> {
   try {
     const supabase = createClient();
 
-    // Use 'local' scope for instant logout without network delay
+    // Revokes this session's refresh token on the server, then clears cookies
     const { error } = await supabase.auth.signOut({ scope: 'local' });
 
     if (error) {
@@ -361,7 +338,7 @@ export async function updateProfile(
     // Update the profile
     // Use type assertion for Supabase client without strict typing
     const { data, error } = await (supabase
-      .from('users') as ReturnType<typeof supabase.from>)
+      .from('profiles') as ReturnType<typeof supabase.from>)
       .update({
         ...updates,
         updated_at: new Date().toISOString(),

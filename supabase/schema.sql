@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS public.podcasts (
   user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE NOT NULL,
   title TEXT NOT NULL,
   description TEXT,
-  audio_url TEXT NOT NULL,
+  audio_url TEXT, -- Legacy public URL; new uploads use audio_path
+  audio_path TEXT, -- Path in the private 'podcast-audio' bucket: {user_id}/{file}
   source_url TEXT,
   duration INTEGER, -- Duration in seconds
   transcript TEXT,
@@ -53,9 +54,15 @@ CREATE TABLE IF NOT EXISTS public.podcasts (
   error_message TEXT,
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
-  
+
   -- Validate status values
-  CONSTRAINT valid_status CHECK (status IN ('uploading', 'transcribing', 'processing', 'ready', 'error'))
+  CONSTRAINT valid_status CHECK (status IN ('uploading', 'transcribing', 'processing', 'ready', 'error')),
+  -- Users can write their own rows directly through the REST API,
+  -- so these limits live in the database, not only in the API routes
+  CONSTRAINT podcasts_audio_path_owner CHECK (audio_path IS NULL OR split_part(audio_path, '/', 1) = user_id::text),
+  CONSTRAINT podcasts_title_length CHECK (char_length(title) <= 255),
+  CONSTRAINT podcasts_description_length CHECK (description IS NULL OR char_length(description) <= 5000),
+  CONSTRAINT podcasts_transcript_length CHECK (transcript IS NULL OR char_length(transcript) <= 1500000)
 );
 
 COMMENT ON TABLE public.podcasts IS 'Uploaded podcasts and episodes';
@@ -118,13 +125,11 @@ CREATE INDEX IF NOT EXISTS idx_podcasts_user_status ON public.podcasts(user_id, 
 CREATE INDEX IF NOT EXISTS idx_podcast_chunks_podcast_id ON public.podcast_chunks(podcast_id);
 CREATE INDEX IF NOT EXISTS idx_podcast_chunks_chunk_index ON public.podcast_chunks(podcast_id, chunk_index);
 
--- Vector similarity search index using IVFFlat
--- Note: This index is created after data is inserted for better performance
--- For small datasets, you can create it immediately
--- For large datasets (100k+ rows), create after initial data load
-CREATE INDEX IF NOT EXISTS idx_podcast_chunks_embedding ON public.podcast_chunks 
-  USING ivfflat (embedding vector_cosine_ops)
-  WITH (lists = 100);
+-- No vector index on purpose: an IVFFlat index built on an empty table
+-- (lists = 100, probes = 1) scans ~1% of rows before the per-user filter,
+-- so searches miss results. An exact scan is correct and fast at this size.
+-- If the table grows past ~100k chunks, add an HNSW index:
+--   CREATE INDEX ON public.podcast_chunks USING hnsw (embedding vector_cosine_ops);
 
 -- Chat messages indexes
 CREATE INDEX IF NOT EXISTS idx_chat_messages_user_id ON public.chat_messages(user_id);
@@ -289,7 +294,8 @@ BEGIN
     NEW.email,
     NEW.raw_user_meta_data->>'full_name',
     NEW.raw_user_meta_data->>'avatar_url'
-  );
+  )
+  ON CONFLICT (id) DO NOTHING;
   RETURN NEW;
 END;
 $$;
@@ -328,89 +334,123 @@ CREATE OR REPLACE TRIGGER update_podcasts_updated_at
 
 -- ---------------------------------------------
 -- Function: Vector similarity search for RAG
--- Searches podcast chunks by embedding similarity
+-- SECURITY INVOKER + auth.uid(): callers can only ever search their own
+-- chunks, and RLS still applies. Never add a caller-supplied user id here.
 -- ---------------------------------------------
 CREATE OR REPLACE FUNCTION public.match_chunks(
   query_embedding vector(1536),
-  match_count INT DEFAULT 5,
-  filter_user_id UUID DEFAULT NULL,
-  filter_podcast_id UUID DEFAULT NULL
+  match_threshold double precision DEFAULT 0.3,
+  match_count integer DEFAULT 5,
+  filter_podcast_id uuid DEFAULT NULL
 )
 RETURNS TABLE (
-  id UUID,
-  podcast_id UUID,
-  content TEXT,
-  start_time REAL,
-  end_time REAL,
-  chunk_index INTEGER,
-  similarity FLOAT
+  chunk_id uuid,
+  podcast_id uuid,
+  podcast_title text,
+  content text,
+  start_time real,
+  end_time real,
+  similarity double precision
 )
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, extensions
 AS $$
-BEGIN
-  RETURN QUERY
   SELECT
     pc.id,
     pc.podcast_id,
+    p.title,
     pc.content,
-    pc.start_time,
-    pc.end_time,
-    pc.chunk_index,
-    1 - (pc.embedding <=> query_embedding) AS similarity
+    pc.start_time::real,
+    pc.end_time::real,
+    (1 - (pc.embedding <=> query_embedding))::double precision
   FROM public.podcast_chunks pc
-  INNER JOIN public.podcasts p ON p.id = pc.podcast_id
-  WHERE
-    -- Filter by user (required for security)
-    (filter_user_id IS NULL OR p.user_id = filter_user_id)
-    -- Optionally filter by specific podcast
+  JOIN public.podcasts p ON p.id = pc.podcast_id
+  WHERE p.user_id = auth.uid()
     AND (filter_podcast_id IS NULL OR pc.podcast_id = filter_podcast_id)
-    -- Only search chunks with embeddings
     AND pc.embedding IS NOT NULL
+    AND 1 - (pc.embedding <=> query_embedding) > match_threshold
   ORDER BY pc.embedding <=> query_embedding
-  LIMIT match_count;
-END;
+  LIMIT LEAST(GREATEST(match_count, 1), 20);
 $$;
 
-COMMENT ON FUNCTION public.match_chunks IS 'Vector similarity search for RAG. Returns most similar chunks to the query embedding.';
+REVOKE ALL ON FUNCTION public.match_chunks(vector, double precision, integer, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.match_chunks(vector, double precision, integer, uuid) TO authenticated;
+
+COMMENT ON FUNCTION public.match_chunks IS 'Vector similarity search over the calling user''s own podcast chunks.';
 
 -- ---------------------------------------------
--- Function: Get podcast with chunk count
--- Helper function to get podcast details with chunk statistics
+-- Per-user rate limits for paid API calls (AssemblyAI / OpenAI)
 -- ---------------------------------------------
-CREATE OR REPLACE FUNCTION public.get_podcast_with_stats(podcast_uuid UUID)
-RETURNS TABLE (
-  id UUID,
-  title TEXT,
-  description TEXT,
-  audio_url TEXT,
-  duration INTEGER,
-  status TEXT,
-  chunk_count BIGINT,
-  created_at TIMESTAMP WITH TIME ZONE
-)
+CREATE TABLE IF NOT EXISTS public.api_usage (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  action text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_usage_user_action_time
+  ON public.api_usage (user_id, action, created_at DESC);
+
+-- RLS on with no policies: clients cannot read, insert, or delete rows.
+ALTER TABLE public.api_usage ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.api_usage FROM anon, authenticated;
+
+-- Limits live here (not in parameters) so calling this directly cannot raise
+-- them. Returns true if the call is allowed and records it.
+CREATE OR REPLACE FUNCTION public.consume_rate_limit(p_action text)
+RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_user uuid := auth.uid();
+  v_limits integer[][];
+  v_pair integer[];
+  v_count integer;
 BEGIN
-  RETURN QUERY
-  SELECT
-    p.id,
-    p.title,
-    p.description,
-    p.audio_url,
-    p.duration,
-    p.status,
-    COUNT(pc.id) AS chunk_count,
-    p.created_at
-  FROM public.podcasts p
-  LEFT JOIN public.podcast_chunks pc ON pc.podcast_id = p.id
-  WHERE p.id = podcast_uuid
-  GROUP BY p.id;
+  IF v_user IS NULL THEN
+    RETURN false;
+  END IF;
+
+  -- {max calls, window in seconds}
+  IF p_action = 'transcribe' THEN
+    v_limits := ARRAY[[5, 86400]];
+  ELSIF p_action = 'index' THEN
+    v_limits := ARRAY[[20, 86400]];
+  ELSIF p_action = 'chat' THEN
+    v_limits := ARRAY[[20, 300], [300, 86400]];
+  ELSE
+    RETURN false;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext(v_user::text || ':' || p_action));
+
+  FOREACH v_pair SLICE 1 IN ARRAY v_limits LOOP
+    SELECT count(*) INTO v_count
+    FROM public.api_usage
+    WHERE user_id = v_user
+      AND action = p_action
+      AND created_at > now() - make_interval(secs => v_pair[2]);
+
+    IF v_count >= v_pair[1] THEN
+      RETURN false;
+    END IF;
+  END LOOP;
+
+  INSERT INTO public.api_usage (user_id, action) VALUES (v_user, p_action);
+
+  DELETE FROM public.api_usage
+  WHERE user_id = v_user AND created_at < now() - interval '2 days';
+
+  RETURN true;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.consume_rate_limit(text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.consume_rate_limit(text) TO authenticated;
 
 -- ============================================
 -- 7. STORAGE SETUP
@@ -419,8 +459,8 @@ $$;
 -- Run storage.sql AFTER this schema.sql
 -- 
 -- The storage.sql file creates:
--- - 'podcasts' bucket (private, 100MB limit, audio files only)
--- - RLS policies for user file access
+-- - 'podcast-audio' bucket (private, 100MB limit, audio files only)
+-- - Owner-only RLS policies (the app uses short-lived signed URLs)
 -- ============================================
 
 -- ============================================
@@ -437,14 +477,15 @@ $$;
 -- - podcasts (podcast episodes)
 -- - podcast_chunks (transcript segments with embeddings)
 -- - chat_messages (chat history)
+-- - api_usage (rate-limit bookkeeping, not readable by clients)
 --
 -- Functions created:
 -- - handle_new_user() - auto-create profile on signup
 -- - update_updated_at() - auto-update timestamps
--- - match_chunks() - vector similarity search for RAG
--- - get_podcast_with_stats() - get podcast with chunk count
+-- - match_chunks() - vector similarity search over the caller's own chunks
+-- - consume_rate_limit() - per-user limits for paid API calls
 --
--- Storage:
--- - podcasts bucket for audio files
+-- Storage (storage.sql):
+-- - podcast-audio bucket (private) for audio files
 --
 -- ============================================

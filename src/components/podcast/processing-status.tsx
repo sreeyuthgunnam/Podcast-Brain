@@ -176,11 +176,13 @@ export function ProcessingStatus({
   const currentStepIndex = getStepIndex(status);
 
   useEffect(() => {
-    if (status === 'processing' && updatedAt) {
+    if ((status === 'processing' || status === 'transcribing') && updatedAt) {
+      // Indexing normally finishes within minutes; transcription of long
+      // episodes can take longer (the server allows a retry after 15 min)
+      const stuckAfter = status === 'processing' ? 2 * 60 * 1000 : 15 * 60 * 1000;
       const checkStuck = () => {
         const lastUpdate = new Date(updatedAt).getTime();
-        const twoMinutes = 2 * 60 * 1000;
-        setIsStuck(Date.now() - lastUpdate > twoMinutes);
+        setIsStuck(Date.now() - lastUpdate > stuckAfter);
       };
       checkStuck();
       const interval = setInterval(checkStuck, 10000);
@@ -266,6 +268,22 @@ export function ProcessingStatus({
                 Retry Processing
               </Button>
             )}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {isStuck && status === 'transcribing' && onRetry && (
+        <Alert className="mb-6 bg-amber-500/10 border-amber-500/20">
+          <AlertTriangle className="h-4 w-4 text-amber-500" />
+          <AlertTitle className="text-amber-500">Transcription Seems Stuck</AlertTitle>
+          <AlertDescription className="mt-2">
+            <p className="mb-3 text-muted-foreground">
+              Transcription is taking much longer than expected. This can happen due to server timeouts.
+            </p>
+            <Button variant="outline" size="sm" onClick={onRetry}>
+              <RefreshCw className="mr-2 h-4 w-4" />
+              Retry Transcription
+            </Button>
           </AlertDescription>
         </Alert>
       )}

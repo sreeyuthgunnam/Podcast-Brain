@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Upload,
@@ -21,6 +21,7 @@ import { showSuccess, showError, showLoading, dismissToast } from '@/lib/toast';
 import { createClient } from '@/lib/supabase/client';
 import {
   uploadPodcastAudio,
+  deletePodcastAudio,
   validateAudioFile,
   getAudioDuration,
   formatFileSize,
@@ -40,7 +41,9 @@ interface PodcastUploaderProps {
 export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  // Storage uploads cannot be aborted mid-flight, so "Cancel" marks the
+  // attempt as cancelled and the finished upload is discarded
+  const uploadAttemptRef = useRef(0);
 
   // State
   const [state, setState] = useState<UploadState>('idle');
@@ -53,6 +56,19 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
   // Form state
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+
+  // One preview URL per selected file (creating it during render leaked a
+  // new blob URL on every keystroke)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
 
   /**
    * Extract title from filename
@@ -162,20 +178,24 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
       return;
     }
 
+    const attempt = ++uploadAttemptRef.current;
+    const isCancelled = () => uploadAttemptRef.current !== attempt;
+
     setState('uploading');
     setProgress(0);
     setError(null);
-    abortControllerRef.current = new AbortController();
 
     // Show loading toast
     const loadingToastId = showLoading('Uploading your podcast...');
 
-    try {
-      // Simulate progress for UX (actual upload doesn't report progress easily)
-      const progressInterval = setInterval(() => {
-        setProgress((prev) => Math.min(prev + 10, 90));
-      }, 500);
+    // Simulate progress for UX (actual upload doesn't report progress easily)
+    const progressInterval = setInterval(() => {
+      setProgress((prev) => Math.min(prev + 10, 90));
+    }, 500);
 
+    let uploadedPath: string | null = null;
+
+    try {
       // Get user ID from Supabase client
       const supabase = createClient();
       const { data: { user }, error: authError } = await supabase.auth.getUser();
@@ -185,9 +205,16 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
       }
 
       // Upload file to storage
-      const { url, path } = await uploadPodcastAudio(file, user.id);
-      
-      clearInterval(progressInterval);
+      const { path } = await uploadPodcastAudio(file, user.id);
+      uploadedPath = path;
+
+      if (isCancelled()) {
+        // User pressed Cancel while the file was uploading: discard it
+        await deletePodcastAudio(path).catch(() => undefined);
+        dismissToast(loadingToastId);
+        return;
+      }
+
       setProgress(95);
 
       // Create podcast record in database
@@ -197,19 +224,26 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
         body: JSON.stringify({
           title: title.trim(),
           description: description.trim() || null,
-          audio_url: url,
           audio_path: path,
           duration: duration,
         }),
       });
 
       if (!response.ok) {
-        const data = await response.json();
+        const data = await response.json().catch(() => ({}));
         throw new Error(data.error || 'Failed to create podcast');
       }
 
       const { data: podcast } = await response.json();
-      
+      uploadedPath = null; // Now owned by the podcast record
+
+      if (isCancelled()) {
+        // Cancelled after the record was created: remove record and audio
+        await fetch(`/api/podcasts/${podcast.id}`, { method: 'DELETE' }).catch(() => undefined);
+        dismissToast(loadingToastId);
+        return;
+      }
+
       setProgress(100);
       setState('success');
 
@@ -252,13 +286,22 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
         router.push(`/episode/${podcast.id}`);
       }, 2000);
     } catch (err) {
+      // Don't leave an orphaned file behind if creating the record failed
+      if (uploadedPath) {
+        await deletePodcastAudio(uploadedPath).catch(() => undefined);
+      }
+
+      dismissToast(loadingToastId);
+      if (isCancelled()) return;
+
       console.error('Upload error:', err);
       setError(err instanceof Error ? err.message : 'Upload failed');
       setState('error');
 
-      // Dismiss loading toast and show error
-      dismissToast(loadingToastId);
+      // Show error toast
       showError('Upload failed', err instanceof Error ? err.message : 'Please try again');
+    } finally {
+      clearInterval(progressInterval);
     }
   };
 
@@ -266,7 +309,7 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
    * Handle cancel upload
    */
   const handleCancel = () => {
-    abortControllerRef.current?.abort();
+    uploadAttemptRef.current++;
     setState('selected');
     setProgress(0);
   };
@@ -371,12 +414,12 @@ export function PodcastUploader({ onSuccess }: PodcastUploaderProps) {
             </Button>
           </div>
 
-          {file && (
+          {file && previewUrl && (
             <div className="p-4 rounded-xl bg-muted/50">
               <audio
                 controls
                 className="w-full h-10"
-                src={URL.createObjectURL(file)}
+                src={previewUrl ?? undefined}
               >
                 Your browser does not support the audio element.
               </audio>

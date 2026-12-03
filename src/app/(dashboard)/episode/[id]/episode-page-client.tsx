@@ -162,51 +162,66 @@ export function EpisodePageClient({ podcast: initialPodcast, chunkCount: initial
     }
   };
 
+  const postJson = async (url: string) => {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ podcastId: podcast.id }),
+    });
+    const data = await response.json().catch(() => ({}));
+    return { ok: response.ok, data };
+  };
+
+  /**
+   * Retry a failed or stuck podcast.
+   * - Already transcribed: only re-run indexing (no transcription cost)
+   * - Otherwise: transcribe again, then index
+   */
   const handleReprocess = async () => {
     setIsReprocessing(true);
     const loadingToastId = showLoading('Starting reprocessing...');
-    
-    try {
-      // Start transcription again
-      const response = await fetch('/api/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ podcastId: podcast.id }),
-      });
 
-      if (response.ok) {
-        const data = await response.json();
-        
-        // After transcription, call embed endpoint to complete indexing
-        if (data.needsEmbedding) {
-          dismissToast(loadingToastId);
-          const embedToastId = showLoading('Indexing for search...');
-          
-          try {
-            await fetch('/api/embed', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ podcastId: podcast.id }),
-            });
-            dismissToast(embedToastId);
-          } catch {
-            dismissToast(embedToastId);
-            // Embedding failed but transcription succeeded - still show success
-          }
+    try {
+      let needsIndexing = Boolean(podcast.transcript);
+
+      if (!needsIndexing) {
+        setPodcast((p) => ({ ...p, status: 'transcribing', updated_at: new Date().toISOString() }));
+        const transcribe = await postJson('/api/transcribe');
+
+        if (transcribe.ok) {
+          needsIndexing = Boolean(transcribe.data.needsEmbedding);
+        } else if (transcribe.data.code === 'ALREADY_TRANSCRIBED') {
+          needsIndexing = true;
         } else {
-          dismissToast(loadingToastId);
+          throw new Error(transcribe.data.error || 'Failed to reprocess');
         }
-        
-        showInfo('Processing complete', 'Your podcast has been processed.');
-        router.refresh();
-      } else {
-        throw new Error('Failed to reprocess');
       }
+
+      if (needsIndexing) {
+        dismissToast(loadingToastId);
+        const indexToastId = showLoading('Indexing for search...');
+        setPodcast((p) => ({ ...p, status: 'processing', updated_at: new Date().toISOString() }));
+        const reindex = await postJson('/api/reindex');
+        dismissToast(indexToastId);
+
+        if (!reindex.ok) {
+          throw new Error(reindex.data.error || 'Indexing failed');
+        }
+      } else {
+        dismissToast(loadingToastId);
+      }
+
+      showInfo('Processing complete', 'Your podcast has been processed.');
     } catch (error) {
       console.error('Reprocess error:', error);
       dismissToast(loadingToastId);
-      showError('Failed to reprocess', 'Please try again.');
+      showError(
+        'Failed to reprocess',
+        error instanceof Error ? error.message : 'Please try again.'
+      );
     } finally {
+      // Pull the real status from the server (local state is not refreshed by router.refresh)
+      await fetchPodcastStatus();
       setIsReprocessing(false);
     }
   };
@@ -281,6 +296,7 @@ export function EpisodePageClient({ podcast: initialPodcast, chunkCount: initial
           <CardContent className="pt-6">
             <ProcessingStatus
               status={podcast.status}
+              errorMessage={podcast.error_message ?? undefined}
               onRetry={handleReprocess}
               podcastId={podcast.id}
               updatedAt={podcast.updated_at}

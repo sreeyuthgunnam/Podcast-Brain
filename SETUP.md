@@ -30,313 +30,35 @@ This guide will walk you through setting up all the required services and config
 2. Copy and save:
    - **Project URL** → `NEXT_PUBLIC_SUPABASE_URL`
    - **anon/public** key → `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - **service_role** key → `SUPABASE_SERVICE_ROLE_KEY`
 
-> ⚠️ **Important**: Never expose the `service_role` key in client-side code!
+> ⚠️ The app does **not** need the `service_role` key. Don't add it to your
+> environment: everything runs with the signed-in user's permissions and RLS.
 
-### 1.3 Enable pgvector Extension
+### 1.3 Create the Database
 
-1. Go to **Database** → **Extensions**
-2. Search for `vector`
-3. Click **Enable** on the `vector` extension
+Everything (pgvector, tables, row-level security, search function, rate limits)
+lives in versioned SQL files in [`supabase/`](./supabase). In **SQL Editor**, run:
 
-Or run this SQL in the SQL Editor:
+1. [`supabase/schema.sql`](./supabase/schema.sql) — extension, tables, RLS policies, functions
+2. [`supabase/storage.sql`](./supabase/storage.sql) — the private `podcast-audio` bucket and its owner-only policies
 
-```sql
-CREATE EXTENSION IF NOT EXISTS vector;
-```
+Both scripts are idempotent, so it is safe to run them again.
 
-### 1.4 Create Database Tables
+> **Upgrading an existing project?** Run every file in
+> [`supabase/migrations/`](./supabase/migrations) that you have not run yet, in
+> date order, **before** deploying the matching app code.
 
-Go to **SQL Editor** and run the following SQL:
+### 1.4 Security Notes
 
-```sql
--- Enable pgvector extension (if not already enabled)
-CREATE EXTENSION IF NOT EXISTS vector;
-
--- Create users table
-CREATE TABLE IF NOT EXISTS users (
-  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
-  email TEXT NOT NULL UNIQUE,
-  full_name TEXT,
-  avatar_url TEXT,
-  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-  updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
--- Create podcasts table
-CREATE TABLE IF NOT EXISTS podcasts (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  title TEXT NOT NULL,
-  description TEXT,
-  audio_url TEXT NOT NULL,
-  audio_duration INTEGER, -- Duration in seconds
-  file_size INTEGER, -- Size in bytes
-  transcription_status TEXT DEFAULT 'pending' CHECK (transcription_status IN ('pending', 'processing', 'completed', 'failed')),
-  transcription_text TEXT,
-  transcription_id TEXT, -- AssemblyAI transcript ID
-  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-  updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
--- Create podcast_chunks table for RAG
-CREATE TABLE IF NOT EXISTS podcast_chunks (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  podcast_id UUID NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  content TEXT NOT NULL,
-  chunk_index INTEGER NOT NULL,
-  start_time INTEGER, -- Start time in milliseconds
-  end_time INTEGER, -- End time in milliseconds
-  embedding VECTOR(1536), -- OpenAI text-embedding-3-small dimension
-  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
--- Create chat_messages table
-CREATE TABLE IF NOT EXISTS chat_messages (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  podcast_id UUID NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-  content TEXT NOT NULL,
-  sources JSONB, -- Array of source chunks used for the response
-  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
--- Create indexes for better query performance
-CREATE INDEX IF NOT EXISTS idx_podcasts_user_id ON podcasts(user_id);
-CREATE INDEX IF NOT EXISTS idx_podcasts_created_at ON podcasts(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_podcast_chunks_podcast_id ON podcast_chunks(podcast_id);
-CREATE INDEX IF NOT EXISTS idx_podcast_chunks_user_id ON podcast_chunks(user_id);
-CREATE INDEX IF NOT EXISTS idx_chat_messages_podcast_id ON chat_messages(podcast_id);
-CREATE INDEX IF NOT EXISTS idx_chat_messages_user_id ON chat_messages(user_id);
-
--- Create vector similarity search index (IVFFlat for better performance)
-CREATE INDEX IF NOT EXISTS idx_podcast_chunks_embedding ON podcast_chunks 
-USING ivfflat (embedding vector_cosine_ops)
-WITH (lists = 100);
-
--- Create updated_at trigger function
-CREATE OR REPLACE FUNCTION update_updated_at_column()
-RETURNS TRIGGER AS $$
-BEGIN
-  NEW.updated_at = NOW();
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
--- Apply trigger to podcasts table
-DROP TRIGGER IF EXISTS update_podcasts_updated_at ON podcasts;
-CREATE TRIGGER update_podcasts_updated_at
-  BEFORE UPDATE ON podcasts
-  FOR EACH ROW
-  EXECUTE FUNCTION update_updated_at_column();
-
--- Apply trigger to users table
-DROP TRIGGER IF EXISTS update_users_updated_at ON users;
-CREATE TRIGGER update_users_updated_at
-  BEFORE UPDATE ON users
-  FOR EACH ROW
-  EXECUTE FUNCTION update_updated_at_column();
-```
-
-### 1.5 Create Vector Search Function
-
-Run this SQL to create the similarity search function:
-
-```sql
--- Function to search podcast chunks by vector similarity
-CREATE OR REPLACE FUNCTION match_podcast_chunks(
-  query_embedding VECTOR(1536),
-  match_threshold FLOAT DEFAULT 0.5,
-  match_count INT DEFAULT 5,
-  p_podcast_id UUID DEFAULT NULL,
-  p_user_id UUID DEFAULT NULL
-)
-RETURNS TABLE (
-  id UUID,
-  podcast_id UUID,
-  content TEXT,
-  chunk_index INTEGER,
-  start_time INTEGER,
-  end_time INTEGER,
-  similarity FLOAT
-)
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  RETURN QUERY
-  SELECT
-    pc.id,
-    pc.podcast_id,
-    pc.content,
-    pc.chunk_index,
-    pc.start_time,
-    pc.end_time,
-    1 - (pc.embedding <=> query_embedding) AS similarity
-  FROM podcast_chunks pc
-  WHERE 
-    (p_podcast_id IS NULL OR pc.podcast_id = p_podcast_id)
-    AND (p_user_id IS NULL OR pc.user_id = p_user_id)
-    AND 1 - (pc.embedding <=> query_embedding) > match_threshold
-  ORDER BY pc.embedding <=> query_embedding
-  LIMIT match_count;
-END;
-$$;
-```
-
-### 1.6 Set Up Row Level Security (RLS)
-
-Run this SQL to enable RLS and create policies:
-
-```sql
--- Enable Row Level Security
-ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE podcasts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE podcast_chunks ENABLE ROW LEVEL SECURITY;
-ALTER TABLE chat_messages ENABLE ROW LEVEL SECURITY;
-
--- Users policies
-CREATE POLICY "Users can view their own profile"
-  ON users FOR SELECT
-  USING (auth.uid() = id);
-
-CREATE POLICY "Users can update their own profile"
-  ON users FOR UPDATE
-  USING (auth.uid() = id);
-
-CREATE POLICY "Users can insert their own profile"
-  ON users FOR INSERT
-  WITH CHECK (auth.uid() = id);
-
--- Podcasts policies
-CREATE POLICY "Users can view their own podcasts"
-  ON podcasts FOR SELECT
-  USING (auth.uid() = user_id);
-
-CREATE POLICY "Users can insert their own podcasts"
-  ON podcasts FOR INSERT
-  WITH CHECK (auth.uid() = user_id);
-
-CREATE POLICY "Users can update their own podcasts"
-  ON podcasts FOR UPDATE
-  USING (auth.uid() = user_id);
-
-CREATE POLICY "Users can delete their own podcasts"
-  ON podcasts FOR DELETE
-  USING (auth.uid() = user_id);
-
--- Podcast chunks policies
-CREATE POLICY "Users can view their own chunks"
-  ON podcast_chunks FOR SELECT
-  USING (auth.uid() = user_id);
-
-CREATE POLICY "Users can insert their own chunks"
-  ON podcast_chunks FOR INSERT
-  WITH CHECK (auth.uid() = user_id);
-
-CREATE POLICY "Users can delete their own chunks"
-  ON podcast_chunks FOR DELETE
-  USING (auth.uid() = user_id);
-
--- Chat messages policies
-CREATE POLICY "Users can view their own messages"
-  ON chat_messages FOR SELECT
-  USING (auth.uid() = user_id);
-
-CREATE POLICY "Users can insert their own messages"
-  ON chat_messages FOR INSERT
-  WITH CHECK (auth.uid() = user_id);
-
-CREATE POLICY "Users can delete their own messages"
-  ON chat_messages FOR DELETE
-  USING (auth.uid() = user_id);
-
--- Service role bypass for API routes
--- Note: Service role key bypasses RLS automatically
-```
-
-### 1.7 Set Up Storage Bucket
-
-1. Go to **Storage** in your Supabase dashboard
-2. Click **"New bucket"**
-3. Configure:
-   - **Name**: `podcast-audio`
-   - **Public bucket**: ✅ Enabled (so audio can be streamed)
-   - **File size limit**: `104857600` (100MB)
-   - **Allowed MIME types**: `audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/webm`
-4. Click **"Create bucket"**
-
-Or run this SQL:
-
-```sql
--- Create storage bucket via SQL (alternative method)
-INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-VALUES (
-  'podcast-audio',
-  'podcast-audio',
-  true,
-  104857600,
-  ARRAY['audio/mpeg', 'audio/wav', 'audio/mp4', 'audio/ogg', 'audio/webm']
-)
-ON CONFLICT (id) DO NOTHING;
-```
-
-### 1.8 Storage Policies
-
-Run this SQL to set up storage policies:
-
-```sql
--- Allow authenticated users to upload to their own folder
-CREATE POLICY "Users can upload their own audio files"
-  ON storage.objects FOR INSERT
-  WITH CHECK (
-    bucket_id = 'podcast-audio' 
-    AND auth.uid()::text = (storage.foldername(name))[1]
-  );
-
--- Allow anyone to read audio files (public bucket)
-CREATE POLICY "Anyone can read audio files"
-  ON storage.objects FOR SELECT
-  USING (bucket_id = 'podcast-audio');
-
--- Allow users to delete their own files
-CREATE POLICY "Users can delete their own audio files"
-  ON storage.objects FOR DELETE
-  USING (
-    bucket_id = 'podcast-audio' 
-    AND auth.uid()::text = (storage.foldername(name))[1]
-  );
-```
-
-### 1.9 Create User on Signup Trigger
-
-Create a trigger to automatically create a user profile on signup:
-
-```sql
--- Function to create user profile on signup
-CREATE OR REPLACE FUNCTION handle_new_user()
-RETURNS TRIGGER AS $$
-BEGIN
-  INSERT INTO public.users (id, email, full_name, avatar_url)
-  VALUES (
-    NEW.id,
-    NEW.email,
-    NEW.raw_user_meta_data->>'full_name',
-    NEW.raw_user_meta_data->>'avatar_url'
-  );
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
-
--- Trigger to call function on new user signup
-DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
-CREATE TRIGGER on_auth_user_created
-  AFTER INSERT ON auth.users
-  FOR EACH ROW
-  EXECUTE FUNCTION handle_new_user();
-```
+- The `podcast-audio` bucket must stay **private**. The app never uses public
+  URLs; the server creates short-lived signed URLs for AssemblyAI.
+- `match_chunks()` is `SECURITY INVOKER` and filters on `auth.uid()`. Never add
+  a caller-supplied user id parameter to it, and never make it `SECURITY DEFINER`.
+- Paid API calls (transcription, indexing, chat) are rate-limited per user by
+  `consume_rate_limit()`. Adjust the limits inside that function.
+- In the Supabase Auth settings for the **Email** provider, keep **Confirm email**
+  on and set the minimum password length to 8 (with digits required), so the
+  password rules shown in the UI are also enforced by the server.
 
 ---
 
@@ -385,7 +107,6 @@ Create a `.env.local` file in your project root:
 # Get these from: Supabase Dashboard → Settings → API
 NEXT_PUBLIC_SUPABASE_URL=https://your-project-id.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
-SUPABASE_SERVICE_ROLE_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 
 # ===========================================
 # OpenAI Configuration
@@ -483,7 +204,6 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
    - Add all variables from your `.env.local`:
      - `NEXT_PUBLIC_SUPABASE_URL`
      - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-     - `SUPABASE_SERVICE_ROLE_KEY`
      - `OPENAI_API_KEY`
      - `ASSEMBLYAI_API_KEY`
      - `NEXT_PUBLIC_APP_URL` (set to your Vercel URL)
@@ -510,8 +230,9 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
 
 - [ ] All environment variables set in production
 - [ ] Supabase URL configuration updated
-- [ ] Database tables created with RLS enabled
-- [ ] Storage bucket configured
+- [ ] `supabase/schema.sql`, `supabase/storage.sql` and all migrations run
+- [ ] `podcast-audio` bucket is private
+- [ ] `NEXT_PUBLIC_APP_URL` set to the production URL (not localhost)
 - [ ] pgvector extension enabled
 - [ ] Custom domain configured (optional)
 - [ ] SSL certificate active
@@ -533,8 +254,8 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
 - Verify the user ID matches in policies
 
 **"Storage upload failed"**
-- Check bucket exists and is public
-- Verify storage policies are set
+- Check the `podcast-audio` bucket exists (it should be private)
+- Verify `supabase/storage.sql` has been run
 - Ensure file size is under 100MB
 
 **"Vector search not working"**
@@ -544,8 +265,8 @@ The app will be available at [http://localhost:3000](http://localhost:3000)
 
 **"Transcription stuck on processing"**
 - Check AssemblyAI API key is valid
-- Verify the audio URL is publicly accessible
 - Check AssemblyAI dashboard for errors
+- Use **Try again** on the episode page (each user can start 5 transcriptions per day)
 
 ### Getting Help
 

@@ -26,7 +26,7 @@ An AI-powered podcast management application that lets you upload podcasts, auto
 
 | Category | Technology |
 |----------|------------|
-| **Framework** | [Next.js 14](https://nextjs.org) (App Router) |
+| **Framework** | [Next.js 15](https://nextjs.org) (App Router) |
 | **Language** | [TypeScript](https://www.typescriptlang.org) |
 | **Styling** | [Tailwind CSS](https://tailwindcss.com) |
 | **Database** | [Supabase](https://supabase.com) (PostgreSQL + pgvector) |
@@ -78,7 +78,9 @@ An AI-powered podcast management application that lets you upload podcasts, auto
 
 4. **Set up the database**
    
-   Follow the instructions in [SETUP.md](./SETUP.md) to configure Supabase
+   In the Supabase SQL Editor, run [`supabase/schema.sql`](./supabase/schema.sql) and then
+   [`supabase/storage.sql`](./supabase/storage.sql). See [SETUP.md](./SETUP.md) for details.
+   Existing projects: run any new files in [`supabase/migrations/`](./supabase/migrations) first.
 
 5. **Run the development server**
    ```bash
@@ -97,7 +99,7 @@ Create a `.env.local` file in the root directory with the following variables:
 |----------|-------------|----------|
 | `NEXT_PUBLIC_SUPABASE_URL` | Your Supabase project URL | ✅ |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anonymous/public key | ✅ |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (server-side only) | ✅ |
+| `SUPABASE_SERVICE_ROLE_KEY` | Not used by the app; leave it unset | ❌ |
 | `OPENAI_API_KEY` | OpenAI API key for embeddings and chat | ✅ |
 | `ASSEMBLYAI_API_KEY` | AssemblyAI API key for transcription | ✅ |
 | `NEXT_PUBLIC_APP_URL` | Your app URL (e.g., http://localhost:3000) | ✅ |
@@ -106,7 +108,6 @@ Create a `.env.local` file in the root directory with the following variables:
 # Supabase
 NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-key
-SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
 
 # OpenAI
 OPENAI_API_KEY=sk-your-openai-key

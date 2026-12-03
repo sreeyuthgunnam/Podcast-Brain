@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createRouteHandlerClient } from '@/lib/supabase/server';
+import { AUDIO_BUCKET, getAudioPath, isOwnedAudioPath } from '@/lib/audio-path';
 import type { Podcast } from '@/types';
 
 // ============================================
@@ -25,17 +26,25 @@ interface RouteParams {
 // VALIDATION SCHEMAS
 // ============================================
 
-const updatePodcastSchema = z.object({
-  title: z.string().min(1).max(255).optional(),
-  description: z.string().max(5000).nullable().optional(),
-  status: z.enum(['uploading', 'transcribing', 'processing', 'ready', 'error']).optional(),
-  transcript: z.string().nullable().optional(),
-  summary: z.string().nullable().optional(),
-  topics: z.array(z.string()).optional(),
-  error_message: z.string().nullable().optional(),
-});
+// Only user-editable metadata. Processing fields (status, transcript, summary,
+// topics, error_message) are owned by the server pipeline.
+const updatePodcastSchema = z
+  .object({
+    title: z.string().trim().min(1).max(255).optional(),
+    description: z.string().max(5000).nullable().optional(),
+  })
+  .strict()
+  .refine((body) => body.title !== undefined || body.description !== undefined, {
+    message: 'Nothing to update',
+  });
 
 type UpdatePodcastInput = z.infer<typeof updatePodcastSchema>;
+
+const idSchema = z.string().uuid();
+
+function notFound() {
+  return NextResponse.json({ error: 'Podcast not found' }, { status: 404 });
+}
 
 // ============================================
 // GET /api/podcasts/[id]
@@ -50,6 +59,7 @@ type UpdatePodcastInput = z.infer<typeof updatePodcastSchema>;
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
+    if (!idSchema.safeParse(id).success) return notFound();
     const supabase = await createRouteHandlerClient();
 
     // Check authentication
@@ -115,12 +125,13 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 /**
  * Update a podcast
  * 
- * Updatable fields: title, description, status, transcript, summary, topics
+ * Updatable fields: title, description
  * Verifies ownership
  */
 export async function PATCH(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
+    if (!idSchema.safeParse(id).success) return notFound();
     const supabase = await createRouteHandlerClient();
 
     // Check authentication
@@ -224,6 +235,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
+    if (!idSchema.safeParse(id).success) return notFound();
     const supabase = await createRouteHandlerClient();
 
     // Check authentication
@@ -242,7 +254,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
     // Fetch podcast to verify ownership and get audio path
     const { data: podcast, error: fetchError } = await supabase
       .from('podcasts')
-      .select('user_id, audio_url')
+      .select('user_id, audio_url, audio_path')
       .eq('id', id)
       .single();
 
@@ -261,14 +273,13 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       );
     }
 
-    // Extract storage path from audio URL
-    // URL format: .../storage/v1/object/public/podcasts/{path}
-    const audioPath = extractStoragePath(podcast.audio_url);
+    // Resolve the storage path (audio_path, or derived from a legacy URL)
+    const audioPath = getAudioPath(podcast);
 
-    // Delete audio file from storage (if path exists)
-    if (audioPath) {
+    // Delete audio file from storage (only ever from the caller's own folder)
+    if (audioPath && isOwnedAudioPath(audioPath, user.id)) {
       const { error: storageError } = await supabase.storage
-        .from('podcasts')
+        .from(AUDIO_BUCKET)
         .remove([audioPath]);
 
       if (storageError) {
@@ -300,22 +311,5 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       { error: 'Internal server error' },
       { status: 500 }
     );
-  }
-}
-
-// ============================================
-// HELPER FUNCTIONS
-// ============================================
-
-/**
- * Extract storage path from Supabase public URL
- */
-function extractStoragePath(url: string): string | null {
-  try {
-    // URL format: https://{project}.supabase.co/storage/v1/object/public/podcasts/{path}
-    const match = url.match(/\/storage\/v1\/object\/public\/podcasts\/(.+)$/);
-    return match ? decodeURIComponent(match[1]) : null;
-  } catch {
-    return null;
   }
 }

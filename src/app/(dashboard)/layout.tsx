@@ -17,7 +17,7 @@ export default async function DashboardLayout({ children }: DashboardLayoutProps
     redirect('/login');
   }
 
-  const { data: profile } = await supabase.from('users').select('*').eq('id', authUser.id).single();
+  const { data: profile } = await supabase.from('profiles').select('*').eq('id', authUser.id).single();
 
   const user: User = {
     id: authUser.id,
