@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createRouteHandlerClient } from '@/lib/supabase/server';
+import { isOwnedAudioPath } from '@/lib/audio-path';
 import type { Podcast, PodcastStatus } from '@/types';
 
 // ============================================
@@ -15,15 +16,28 @@ import type { Podcast, PodcastStatus } from '@/types';
 // ============================================
 
 const createPodcastSchema = z.object({
-  title: z.string().min(1, 'Title is required').max(255, 'Title too long'),
+  title: z.string().trim().min(1, 'Title is required').max(255, 'Title too long'),
   description: z.string().max(5000, 'Description too long').nullable().optional(),
-  audio_url: z.string().url('Invalid audio URL'),
-  audio_path: z.string().optional(), // Storage path for deletion
-  source_url: z.string().url('Invalid source URL').nullable().optional(),
-  duration: z.number().positive().nullable().optional(),
+  // Path of the file the client uploaded to the private bucket: {user_id}/{file}.
+  // Arbitrary URLs are not accepted, so the server's AssemblyAI key can only
+  // ever transcribe audio the user actually uploaded.
+  audio_path: z.string().min(1).max(300),
+  duration: z.number().int().positive().max(24 * 60 * 60).nullable().optional(),
 });
 
 type CreatePodcastInput = z.infer<typeof createPodcastSchema>;
+
+const listQuerySchema = z.object({
+  search: z.string().max(200).optional(),
+  status: z.enum(['uploading', 'transcribing', 'processing', 'ready', 'error']).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  offset: z.coerce.number().int().min(0).max(100000).default(0),
+});
+
+/** Escape LIKE wildcards so a search for "50%" matches literally */
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
 
 // ============================================
 // GET /api/podcasts
@@ -55,15 +69,23 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // Parse query parameters
+    // Parse and validate query parameters
     const { searchParams } = new URL(request.url);
-    const search = searchParams.get('search');
-    const status = searchParams.get('status') as PodcastStatus | null;
-    const limit = Math.min(
-      parseInt(searchParams.get('limit') || '20', 10),
-      100
-    );
-    const offset = parseInt(searchParams.get('offset') || '0', 10);
+    const parsedQuery = listQuerySchema.safeParse({
+      search: searchParams.get('search') ?? undefined,
+      status: searchParams.get('status') ?? undefined,
+      limit: searchParams.get('limit') ?? undefined,
+      offset: searchParams.get('offset') ?? undefined,
+    });
+
+    if (!parsedQuery.success) {
+      return NextResponse.json(
+        { error: 'Invalid query parameters', details: parsedQuery.error.issues },
+        { status: 400 }
+      );
+    }
+
+    const { search, status, limit, offset } = parsedQuery.data;
 
     // Build query
     let query = supabase
@@ -74,7 +96,7 @@ export async function GET(request: NextRequest) {
 
     // Apply search filter
     if (search) {
-      query = query.ilike('title', `%${search}%`);
+      query = query.ilike('title', `%${escapeLike(search)}%`);
     }
 
     // Apply status filter
@@ -119,10 +141,8 @@ export async function GET(request: NextRequest) {
  * Request body:
  * - title: string (required)
  * - description: string (optional)
- * - audio_url: string (required)
- * - audio_path: string (optional, for storage deletion)
- * - source_url: string (optional)
- * - duration: number (optional)
+ * - audio_path: string (required) - {user_id}/{file} in the podcast-audio bucket
+ * - duration: number (optional, seconds)
  */
 export async function POST(request: NextRequest) {
   try {
@@ -159,6 +179,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // The file must be in the caller's own folder
+    if (!isOwnedAudioPath(body.audio_path, user.id)) {
+      return NextResponse.json(
+        { error: 'Invalid audio file path' },
+        { status: 400 }
+      );
+    }
+
     // Create podcast record
     const { data: podcast, error: insertError } = await supabase
       .from('podcasts')
@@ -166,8 +194,9 @@ export async function POST(request: NextRequest) {
         user_id: user.id,
         title: body.title,
         description: body.description || null,
-        audio_url: body.audio_url,
-        source_url: body.source_url || null,
+        audio_path: body.audio_path,
+        audio_url: null,
+        source_url: null,
         duration: body.duration || null,
         status: 'uploading' as PodcastStatus,
         topics: [],

@@ -18,7 +18,7 @@
 /**
  * User Profile
  * Extends Supabase auth.users with additional profile data
- * Stored in: public.users table
+ * Stored in: public.profiles table
  */
 export interface User {
   /** UUID from Supabase Auth */
@@ -58,8 +58,10 @@ export interface Podcast {
   title: string;
   /** Episode description (optional) */
   description: string | null;
-  /** Supabase Storage URL for the audio file */
-  audio_url: string;
+  /** Legacy public URL (podcasts uploaded before the bucket went private) */
+  audio_url: string | null;
+  /** Path in the private 'podcast-audio' bucket: {user_id}/{file} */
+  audio_path: string | null;
   /** Original source URL if imported from RSS/URL (optional) */
   source_url: string | null;
   /** Duration in seconds (optional, populated after upload) */
@@ -215,7 +217,7 @@ export interface ChatResponse {
  */
 export interface UploadResponse {
   podcast_id: string;
-  audio_url: string;
+  audio_path: string;
 }
 
 /**
@@ -244,7 +246,7 @@ export interface TranscribeRequest {
 export interface Database {
   public: {
     Tables: {
-      users: {
+      profiles: {
         Row: User;
         Insert: Partial<User> & { id: string; email: string };
         Update: Partial<User>;
@@ -252,13 +254,13 @@ export interface Database {
       };
       podcasts: {
         Row: Podcast;
-        Insert: Partial<Podcast> & { user_id: string; title: string; audio_url: string };
+        Insert: Partial<Podcast> & { user_id: string; title: string };
         Update: Partial<Podcast>;
         Relationships: [
           {
             foreignKeyName: "podcasts_user_id_fkey";
             columns: ["user_id"];
-            referencedRelation: "users";
+            referencedRelation: "profiles";
             referencedColumns: ["id"];
           }
         ];
@@ -284,7 +286,7 @@ export interface Database {
           {
             foreignKeyName: "chat_messages_user_id_fkey";
             columns: ["user_id"];
-            referencedRelation: "users";
+            referencedRelation: "profiles";
             referencedColumns: ["id"];
           }
         ];
@@ -297,10 +299,9 @@ export interface Database {
       match_chunks: {
         Args: {
           query_embedding: string;
-          match_threshold: number;
-          match_count: number;
-          filter_user_id: string;
-          filter_podcast_id: string | null;
+          match_threshold?: number;
+          match_count?: number;
+          filter_podcast_id?: string | null;
         };
         Returns: {
           chunk_id: string;
@@ -311,6 +312,10 @@ export interface Database {
           end_time: number | null;
           similarity: number;
         }[];
+      };
+      consume_rate_limit: {
+        Args: { p_action: 'transcribe' | 'index' | 'chat' };
+        Returns: boolean;
       };
     };
     Enums: {

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
 import { ThemeProvider } from "@/components/theme-provider";
+import { getSiteUrl } from "@/lib/site-url";
 import "./globals.css";
 
 const geistSans = localFont({
@@ -33,32 +34,21 @@ export const metadata: Metadata = {
   ],
   authors: [{ name: "Podcast Brain" }],
   creator: "Podcast Brain",
-  metadataBase: new URL(
-    process.env.NEXT_PUBLIC_APP_URL || "https://podcastbrain.app"
-  ),
+  metadataBase: new URL(getSiteUrl()),
   openGraph: {
     type: "website",
     locale: "en_US",
-    url: "https://podcastbrain.app",
+    url: "/",
     title: "Podcast Brain - AI-Powered Podcast Search",
     description:
       "Search, summarize, and chat with hundreds of hours of podcast content instantly using AI.",
     siteName: "Podcast Brain",
-    images: [
-      {
-        url: "/og-image.png",
-        width: 1200,
-        height: 630,
-        alt: "Podcast Brain - AI-Powered Podcast Search",
-      },
-    ],
   },
   twitter: {
-    card: "summary_large_image",
+    card: "summary",
     title: "Podcast Brain - AI-Powered Podcast Search",
     description:
       "Search, summarize, and chat with hundreds of hours of podcast content instantly using AI.",
-    images: ["/og-image.png"],
   },
   robots: {
     index: true,
@@ -73,10 +63,7 @@ export const metadata: Metadata = {
   },
   icons: {
     icon: "/favicon.ico",
-    shortcut: "/favicon-16x16.png",
-    apple: "/apple-touch-icon.png",
   },
-  manifest: "/site.webmanifest",
 };
 
 export default function RootLayout({

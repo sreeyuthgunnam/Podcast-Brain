@@ -4,11 +4,11 @@
  */
 
 import { MetadataRoute } from 'next';
-
-const BASE_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://podcastbrain.app';
+import { getSiteUrl } from '@/lib/site-url';
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const currentDate = new Date().toISOString();
+  const BASE_URL = getSiteUrl();
 
   return [
     {

@@ -9,6 +9,7 @@
  */
 
 import { createClient } from '@/lib/supabase/client';
+import { AUDIO_BUCKET } from '@/lib/audio-path';
 
 // ============================================
 // CONSTANTS
@@ -33,17 +34,24 @@ const ALLOWED_MIME_TYPES = [
 /** Allowed file extensions */
 const ALLOWED_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.ogg', '.webm'];
 
-/** Storage bucket name */
-const BUCKET_NAME = 'podcast-audio';
+/** Storage bucket name (private bucket) */
+const BUCKET_NAME = AUDIO_BUCKET;
+
+/** Content type by extension, for browsers that report an empty/odd MIME type */
+const MIME_BY_EXTENSION: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.webm': 'audio/webm',
+};
 
 // ============================================
 // TYPES
 // ============================================
 
 export interface UploadResult {
-  /** Public URL of the uploaded file */
-  url: string;
-  /** Storage path (for deletion) */
+  /** Storage path in the private bucket: {user_id}/{file} */
   path: string;
 }
 
@@ -63,13 +71,12 @@ export interface ValidationResult {
  * 
  * @param file - The audio file to upload
  * @param userId - The user's ID (for organizing files)
- * @returns Promise with the public URL and storage path
+ * @returns Promise with the storage path (the bucket is private, so there is no public URL)
  * @throws Error if upload fails
  * 
  * @example
  * ```ts
- * const { url, path } = await uploadPodcastAudio(file, userId);
- * console.log('Uploaded to:', url);
+ * const { path } = await uploadPodcastAudio(file, userId);
  * ```
  */
 export async function uploadPodcastAudio(
@@ -80,14 +87,23 @@ export async function uploadPodcastAudio(
 
   // Generate unique filename: {userId}/{timestamp}_{filename}
   const timestamp = Date.now();
-  const sanitizedFilename = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
+  const sanitizedFilename = file.name
+    .replace(/[^a-zA-Z0-9.-]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .slice(-120);
   const path = `${userId}/${timestamp}_${sanitizedFilename}`;
+
+  const extension = '.' + (file.name.split('.').pop() || '').toLowerCase();
+  const contentType = ALLOWED_MIME_TYPES.includes(file.type)
+    ? file.type
+    : MIME_BY_EXTENSION[extension] || 'audio/mpeg';
 
   // Upload file to Supabase Storage
   const { data, error } = await supabase.storage
     .from(BUCKET_NAME)
     .upload(path, file, {
       cacheControl: '3600',
+      contentType,
       upsert: false,
     });
 
@@ -96,15 +112,7 @@ export async function uploadPodcastAudio(
     throw new Error(`Failed to upload file: ${error.message}`);
   }
 
-  // Get public URL
-  const { data: urlData } = supabase.storage
-    .from(BUCKET_NAME)
-    .getPublicUrl(data.path);
-
-  return {
-    url: urlData.publicUrl,
-    path: data.path,
-  };
+  return { path: data.path };
 }
 
 /**

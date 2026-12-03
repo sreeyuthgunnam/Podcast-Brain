@@ -43,7 +43,8 @@ interface PodcastChunkInsert {
 // ============================================================================
 
 const DEFAULT_LIMIT = 5;
-const DEFAULT_SIMILARITY_THRESHOLD = 0.7;
+/** Cosine similarity cut-off; text-embedding-3-small scores relevant text ~0.3-0.6 */
+const DEFAULT_SIMILARITY_THRESHOLD = 0.3;
 const BATCH_SIZE = 20; // Process embeddings in batches
 
 // ============================================================================
@@ -85,13 +86,11 @@ export async function indexPodcastChunks(
     throw new Error('Podcast has no transcript to index');
   }
 
-  // Delete existing chunks for this podcast (re-indexing)
-  await deletePodcastChunks(podcastId);
-
   // Chunk the transcript
   const chunks = chunkTranscript(podcast.transcript);
 
   if (chunks.length === 0) {
+    await deletePodcastChunks(podcastId);
     return;
   }
 
@@ -120,6 +119,10 @@ export async function indexPodcastChunks(
       });
     }
   }
+
+  // Only replace the old chunks once every embedding has been generated,
+  // so a failed OpenAI call does not leave the podcast with no chunks
+  await deletePodcastChunks(podcastId);
 
   // Insert all chunks in batches
   const insertBatchSize = 100;
@@ -151,14 +154,17 @@ export async function indexPodcastChunks(
 // ============================================================================
 
 /**
- * Search for chunks similar to the query using semantic search
+ * Search the signed-in user's chunks for ones similar to the query.
+ *
+ * Scoping to the current user happens inside the database: match_chunks()
+ * is SECURITY INVOKER and filters on auth.uid(), so a caller can never
+ * search another user's podcasts, even by passing their podcast id.
+ *
  * @param query - The search query
- * @param userId - The user ID (for filtering user's podcasts only)
  * @param options - Search options (podcastId filter, limit, threshold)
  */
 export async function searchSimilarChunks(
   query: string,
-  userId: string,
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
   const {
@@ -172,92 +178,37 @@ export async function searchSimilarChunks(
   // Generate embedding for the query
   const queryEmbedding = await generateEmbedding(query);
 
-  // Try using the RPC function first
-  try {
-    const { data, error } = await supabase.rpc('match_chunks', {
-      query_embedding: `[${queryEmbedding.join(',')}]`,
-      match_threshold: similarityThreshold,
-      match_count: limit,
-      filter_user_id: userId,
-      filter_podcast_id: podcastId || null,
-    });
-
-    if (!error && data && data.length > 0) {
-      // Transform results to SearchResult format
-      const results: SearchResult[] = data.map((row: {
-        chunk_id: string;
-        podcast_id: string;
-        podcast_title: string;
-        content: string;
-        start_time: number | null;
-        end_time: number | null;
-        similarity: number;
-      }) => ({
-        chunkId: row.chunk_id,
-        podcastId: row.podcast_id,
-        podcastTitle: row.podcast_title,
-        content: row.content,
-        startTime: row.start_time,
-        endTime: row.end_time,
-        similarity: row.similarity,
-      }));
-
-      return results;
-    }
-    // RPC returned no results or failed, try fallback
-  } catch {
-    // RPC error, use fallback
-  }
-
-  // Fallback: Direct query without using match_chunks function
-  // This works even if the function isn't set up correctly
-  let queryBuilder = supabase
-    .from('podcast_chunks')
-    .select(`
-      id,
-      podcast_id,
-      content,
-      start_time,
-      end_time,
-      podcasts!inner(title, user_id)
-    `)
-    .eq('podcasts.user_id', userId);
-
-  if (podcastId) {
-    queryBuilder = queryBuilder.eq('podcast_id', podcastId);
-  }
-
-  const { data: chunks, error: queryError } = await queryBuilder.limit(limit * 2);
-
-  if (queryError) {
-    console.error('[Search] Direct query failed:', queryError.message);
-    return [];
-  }
-
-  if (!chunks || chunks.length === 0) {
-    return [];
-  }
-
-  // Return chunks without similarity scoring (basic fallback)
-  // Note: Supabase joins return arrays, so we handle both cases
-  const results: SearchResult[] = chunks.slice(0, limit).map((chunk) => {
-    // Handle both array and object cases for the joined podcasts data
-    const podcastData = Array.isArray(chunk.podcasts) 
-      ? chunk.podcasts[0] 
-      : chunk.podcasts;
-    
-    return {
-      chunkId: chunk.id,
-      podcastId: chunk.podcast_id,
-      podcastTitle: podcastData?.title || 'Unknown',
-      content: chunk.content,
-      startTime: chunk.start_time,
-      endTime: chunk.end_time,
-      similarity: 0.8, // Default similarity for fallback
-    };
+  const { data, error } = await supabase.rpc('match_chunks', {
+    query_embedding: `[${queryEmbedding.join(',')}]`,
+    match_threshold: similarityThreshold,
+    match_count: limit,
+    filter_podcast_id: podcastId || null,
   });
 
-  return results;
+  if (error) {
+    // Do not fall back to unranked chunks: answers built on random context
+    // look plausible but are wrong. Surface the failure instead.
+    console.error('[Search] match_chunks failed:', error.message);
+    throw new Error('Vector search failed');
+  }
+
+  return (data || []).map((row: {
+    chunk_id: string;
+    podcast_id: string;
+    podcast_title: string;
+    content: string;
+    start_time: number | null;
+    end_time: number | null;
+    similarity: number;
+  }) => ({
+    chunkId: row.chunk_id,
+    podcastId: row.podcast_id,
+    podcastTitle: row.podcast_title,
+    content: row.content,
+    startTime: row.start_time,
+    endTime: row.end_time,
+    similarity: row.similarity,
+  }));
 }
 
 // ============================================================================

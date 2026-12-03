@@ -114,7 +114,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // Prepare conversation history (last 10 messages for context)
       const history = messages.slice(-10).map((msg) => ({
         role: msg.role,
-        content: msg.content,
+        content: msg.content.slice(0, 4000),
       }));
 
       const response = await fetch('/api/chat', {
@@ -124,7 +124,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         },
         body: JSON.stringify({
           message: content.trim(),
-          podcastId: currentPodcastId,
+          // Omit when chatting across all podcasts (null is not a podcast id)
+          ...(currentPodcastId ? { podcastId: currentPodcastId } : {}),
           history,
         }),
       });

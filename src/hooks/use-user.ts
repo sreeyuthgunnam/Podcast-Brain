@@ -56,12 +56,12 @@ export function useUser(): UseUserReturn {
   const supabase = createClient();
 
   /**
-   * Fetch the user's profile from the users table
+   * Fetch the user's profile from the profiles table
    */
   const fetchProfile = useCallback(async (userId: string) => {
     try {
       const { data, error: profileError } = await supabase
-        .from('users')
+        .from('profiles')
         .select('*')
         .eq('id', userId)
         .single();
