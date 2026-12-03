@@ -30,7 +30,7 @@
     "assemblyai": "^4.19.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "lucide-react": "^0.555.0",
+    "lucide-react": "^1.84.0",
     "next": "^15.5.29",
     "openai": "^6.9.1",
     "react": "^19.3.1",
